@@ -1,0 +1,171 @@
+"""Rank versus pick-freeze first-order Sobol' index benchmarks.
+
+The base sample size n is a power of two for the Saltelli estimator.
+"same_n" uses n rank observations versus n*(d+2) pick-freeze model
+evaluations. "same_evaluations" gives both estimators n*(d+2) model
+evaluations. In both cases the rank estimator uses IID uniform inputs
+and the existing SciPy estimator uses scrambled quasi-Monte Carlo
+inputs. The latter also computes total-order indices.
+
+Timing the estimators on precomputed outputs excludes model evaluations
+and sample generation; end-to-end timings include both. The accuracy
+benchmark measures first-order RMSE over independent repetitions with
+the same evaluation budget, not the same base sample size.
+"""
+
+import numpy as np
+
+from .common import Benchmark, safe_import
+
+with safe_import():
+    from scipy import stats
+
+
+def _check_method(method):
+    name = "sobol_rank" if method == "rank" else "sobol_indices"
+    if not hasattr(stats, name):
+        raise NotImplementedError(f"{name} is unavailable")
+
+
+def _additive(x):
+    weights = np.arange(1, x.shape[0] + 1)[:, None] / x.shape[0]
+    return np.sum(weights * x, axis=0)
+
+
+def _trigonometric(x):
+    # A more costly, vectorized model (no artificial sleeps).
+    weights = np.arange(1, x.shape[0] + 1)[:, None] / x.shape[0]
+    y = np.zeros(x.shape[1])
+    for k in range(1, 9):
+        y += np.sum(weights * np.sin(k * np.pi * x), axis=0) / k
+    return y
+
+
+def _rank_size(d, n, budget):
+    return n if budget == "same_n" else n * (d + 2)
+
+
+def _estimate(method, dists, n, rank_n, model, rng):
+    if method == "rank":
+        x = rng.random((rank_n, len(dists)))
+        return stats.sobol_rank(x, model(x.T))
+    return stats.sobol_indices(func=model, n=n, dists=dists,
+                               rng=rng).first_order
+
+
+def _pick_freeze_data(d, n, model, rng):
+    # Recreate a valid Saltelli design for unit-uniform inputs, so
+    # timing with precomputed evaluations uses the public dict API.
+    A, B = stats.qmc.Sobol(2*d, rng=rng).random(n).T.reshape(2, d, n)
+    f_A = model(A)[None, :]
+    f_B = model(B)[None, :]
+    f_AB = np.empty((d, 1, n))
+    for i in range(d):
+        AB = A.copy()
+        AB[i] = B[i]
+        f_AB[i, 0] = model(AB)
+    return dict(f_A=f_A, f_B=f_B, f_AB=f_AB)
+
+
+class SobolIndexCost(Benchmark):
+    param_names = ["method", "d", "n", "budget"]
+    params = [
+        ["rank", "pick_freeze"],
+        [3, 10, 30],
+        [256, 1024],
+        ["same_n", "same_evaluations"],
+    ]
+
+    def setup(self, method, d, n, budget):
+        _check_method(method)
+        self.dists = [stats.uniform()] * d
+        self.rank_n = _rank_size(d, n, budget)
+        rng = np.random.default_rng(92148)
+        # Exclude one-time loading of direction numbers from the timing.
+        if method == "pick_freeze":
+            stats.qmc.Sobol(1, rng=np.random.default_rng(0))
+            self.data = _pick_freeze_data(d, n, _additive, rng)
+        else:
+            self.x = rng.random((self.rank_n, d))
+            self.y = _additive(self.x.T)
+
+    def time_end_to_end(self, method, d, n, budget):
+        _estimate(method, self.dists, n, self.rank_n, _additive,
+                  np.random.default_rng(1724))
+
+    def time_end_to_end_trigonometric(self, method, d, n, budget):
+        _estimate(method, self.dists, n, self.rank_n, _trigonometric,
+                  np.random.default_rng(1724))
+
+    def time_precomputed(self, method, d, n, budget):
+        if method == "rank":
+            stats.sobol_rank(self.x, self.y)
+        else:
+            stats.sobol_indices(func=self.data, n=n)
+
+    def track_model_evaluations(self, method, d, n, budget):
+        evaluations = 0
+
+        def counted_model(x):
+            nonlocal evaluations
+            evaluations += x.shape[1]
+            return _additive(x)
+
+        _estimate(method, self.dists, n, self.rank_n, counted_model,
+                  np.random.default_rng(1724))
+        return evaluations
+
+    track_model_evaluations.unit = "evaluations"
+
+
+def _accuracy_problem(problem):
+    if problem == "additive":
+        d = 10
+        weights = np.arange(1, d + 1)
+        return d, _additive, weights**2 / np.sum(weights**2)
+
+    if problem == "ishigami":
+        a, b = 7, 0.1
+
+        def model(x):
+            x = 2*np.pi*x - np.pi
+            return np.sin(x[0]) + a*np.sin(x[1])**2 + b*x[2]**4*np.sin(x[0])
+
+        var = 0.5 + a*a/8 + b*np.pi**4/5 + b*b*np.pi**8/18
+        first = np.array([0.5 + b*np.pi**4/5 + b*b*np.pi**8/50,
+                          a*a/8, 0.0]) / var
+        return 3, model, first
+
+    # Sobol' g-function: a multiplicative model with interactions.
+    d = 20
+    a = np.arange(d)[:, None] / 2
+
+    def model(x):
+        return np.prod((np.abs(4*x - 2) + a) / (1 + a), axis=0)
+
+    v = 1 / (3*(1 + a[:, 0])**2)
+    return d, model, v / (np.prod(1 + v) - 1)
+
+
+class SobolIndexAccuracy(Benchmark):
+    param_names = ["method", "problem", "n"]
+    params = [
+        ["rank", "pick_freeze"],
+        ["additive", "ishigami", "g_function"],
+        [256, 1024, 4096],
+    ]
+
+    def setup(self, method, problem, n):
+        _check_method(method)
+        d, self.model, self.truth = _accuracy_problem(problem)
+        self.dists = [stats.uniform()] * d
+        self.rank_n = n * (d + 2)
+
+    def track_rmse(self, method, problem, n):
+        squared_errors = []
+        for seed in range(16):
+            rng = np.random.default_rng(220726 + seed)
+            indices = _estimate(method, self.dists, n, self.rank_n,
+                                self.model, rng)
+            squared_errors.append((indices - self.truth)**2)
+        return np.sqrt(np.mean(squared_errors))
