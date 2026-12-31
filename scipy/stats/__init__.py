@@ -547,6 +547,7 @@ Sensitivity Analysis
    :toctree: generated/
 
    sobol_indices
+   sobol_rank
 
 Plot-tests
 ----------

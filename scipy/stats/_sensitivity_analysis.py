@@ -9,6 +9,7 @@ import numpy as np
 from scipy.stats._common import ConfidenceInterval
 from scipy.stats._qmc import _never_uses_global_rng, check_random_state
 from scipy.stats._resampling import BootstrapResult, bootstrap
+from scipy.stats._warnings_errors import ConstantInputWarning
 from scipy.stats import qmc
 from scipy._lib._array_api import xp_capabilities
 from scipy._lib._util import _transition_to_rng
@@ -20,7 +21,7 @@ if TYPE_CHECKING:
 
 
 __all__ = [
-    'sobol_indices'
+    'sobol_indices', 'sobol_rank'
 ]
 
 
@@ -730,3 +731,176 @@ def sobol_indices(
         )
 
     return SobolResult(**res)
+
+
+@xp_capabilities(np_only=True, reason="Uses NumPy sorting and validation.")
+def sobol_rank(x, y):
+    r"""Estimate first-order Sobol' indices from paired sample data.
+
+    Compute first-order global sensitivity indices using the rank-based
+    estimator of Gamboa et al. [1]_. A single sample of inputs and model
+    evaluations is sufficient; a pick-freeze design is not needed.
+
+    Parameters
+    ----------
+    x : array_like, shape (n, d) or (n,)
+        Real, finite input observations. Rows represent the `n` independent
+        realizations and columns the `d` input variables. The input
+        variables are assumed to be independent and continuously
+        distributed; observations in each column must be distinct.
+        At least two observations are required.
+    y : array_like, shape (n,) or (n, s)
+        Real, finite model outputs paired with the rows of `x`. If there are
+        multiple output variables, indices are computed separately for
+        each of the `s` columns.
+
+    Returns
+    -------
+    first_order : ndarray
+        Estimated first-order Sobol' indices, of shape (d,) for
+        one-dimensional `y` or (s, d) for two-dimensional `y`.
+        A constant output has undefined indices, so its entries are NaN.
+
+    Warns
+    -----
+    ConstantInputWarning
+        At least one output column is constant.
+
+    See Also
+    --------
+    sobol_indices : Estimate first-order and total-order Sobol' indices
+        using a pick-freeze design.
+    chatterjeexi : Chatterjee's rank correlation coefficient.
+
+    Notes
+    -----
+    The first-order Sobol' index of input :math:`X_i` for scalar output
+    :math:`Y` with finite, nonzero variance is
+
+    .. math::
+
+        S_i = \frac{\operatorname{Var}(\mathbb{E}[Y\mid X_i])}
+                    {\operatorname{Var}(Y)}.
+
+    Let :math:`y_{(j;i)}` denote the output paired with the :math:`j`-th
+    smallest observation of input :math:`X_i`, and define
+    :math:`y_{(n+1;i)} = y_{(1;i)}`. The rank estimator in [1]_, Section 4,
+    is
+
+    .. math::
+
+        \widehat S_i =
+        \frac{\sum_{j=1}^n (y_{(j;i)}-\bar y)
+                          (y_{(j+1;i)}-\bar y)}
+             {\sum_{j=1}^n (y_j-\bar y)^2}.
+
+    Centering the values before forming the products is algebraically
+    equivalent to the cyclic estimator and avoids cancellation when
+    the output has a large mean. Sorting each input requires
+    :math:`O(n\log n)` time per variable. All indices use the same
+    `n` model evaluations, in contrast to pick-freeze designs [2]_.
+
+    The assumptions for consistency and asymptotic normality are
+    discussed in [1]_. Although the population indices are between zero
+    and one, finite-sample estimates can be negative, and the sum of
+    estimated first-order indices is not constrained to one.
+    No clipping or renormalization is performed.
+
+    Tied input observations are rejected because their ordering is not
+    defined by continuous ranks. Output ties are allowed. The function
+    does not provide confidence intervals, interaction or total-order
+    indices. For dependent inputs, the ratios of conditional variances
+    need not obey the independent-input Sobol' variance decomposition.
+
+    References
+    ----------
+    .. [1] F. Gamboa, P. Gremaud, T. Klein and A. Lagnoux, "Global
+           sensitivity analysis: A novel generation of mighty estimators
+           based on rank statistics", Bernoulli 28(4), 2345-2374, 2022.
+           :doi:`10.3150/21-BEJ1421`
+    .. [2] F. Gamboa, A. Janon, T. Klein, A. Lagnoux and C. Prieur,
+           "Statistical inference for Sobol pick-freeze Monte Carlo method",
+           Statistics 50(4), 881-902, 2016.
+           :doi:`10.1080/02331888.2015.1105803`
+
+    Examples
+    --------
+    For three independent uniform inputs with
+    :math:`Y = X_1 + 2X_2`, the theoretical first-order indices are
+    :math:`(1/5, 4/5, 0)`.
+
+    >>> import numpy as np
+    >>> from scipy.stats import sobol_rank
+    >>> rng = np.random.default_rng(42)
+    >>> x = rng.random((20_000, 3))
+    >>> y = x[:, 0] + 2*x[:, 1]
+    >>> np.allclose(sobol_rank(x, y), [0.2, 0.8, 0.0], atol=0.03)
+    True
+
+    Multiple outputs can be analyzed with the same input sample.
+
+    >>> y = np.column_stack((x[:, 0], x[:, 1]))
+    >>> np.allclose(sobol_rank(x, y), [[1, 0, 0], [0, 1, 0]], atol=0.03)
+    True
+    """
+    x, y = np.asarray(x), np.asarray(y)
+    if x.ndim not in (1, 2) or y.ndim not in (1, 2):
+        raise ValueError("`x` and `y` must be one- or two-dimensional.")
+    scalar_output = y.ndim == 1
+    x = x[:, None] if x.ndim == 1 else x
+    y = y[:, None] if y.ndim == 1 else y
+    if len(x) != len(y):
+        raise ValueError("`x` and `y` must have the same number of rows.")
+    if len(x) < 2:
+        raise ValueError("At least two observations are required.")
+    if x.shape[1] == 0 or y.shape[1] == 0:
+        raise ValueError("`x` and `y` must contain at least one column.")
+    if x.dtype.kind not in "biuf" or y.dtype.kind not in "biuf":
+        raise ValueError("`x` and `y` must contain real-valued observations.")
+    if not np.all(np.isfinite(x)) or not np.all(np.isfinite(y)):
+        raise ValueError("`x` and `y` must contain only finite values.")
+
+    # Removing a common origin before scaling preserves differences
+    # between nearly equal, large outputs. If the subtraction overflows
+    # for a column, scale that column first.
+    if y.dtype.kind in "iu":
+        # Unsigned subtraction of the column minimum gives the exact
+        # nonnegative integer differences, even for signed integer data.
+        origin = np.min(y, axis=0).astype(np.uint64)
+        centered = (y.astype(np.uint64) - origin).astype(np.float64)
+    else:
+        y = y.astype(np.result_type(y.dtype, np.float64), copy=False)
+        with np.errstate(over='ignore'):
+            centered = y - y[0]
+        overflow = ~np.all(np.isfinite(centered), axis=0)
+        if np.any(overflow):
+            z = y[:, overflow]
+            z = z / np.max(np.abs(z), axis=0)
+            centered[:, overflow] = z - z[0]
+
+    scale = np.max(np.abs(centered), axis=0)
+    constant = scale == 0
+    centered /= np.where(constant, 1, scale)
+    centered -= np.mean(centered, axis=0)
+    denominator = np.sum(centered**2, axis=0)
+    if np.any(constant):
+        warnings.warn("An output is constant; its Sobol' indices are undefined.",
+                      ConstantInputWarning, stacklevel=2)
+
+    # Work on one input at a time; the outputs are sorted according to
+    # the input ranks, not according to their own values.
+    indices = np.empty((y.shape[1], x.shape[1]), dtype=centered.dtype)
+    for i, xi in enumerate(x.T):
+        order = np.argsort(xi)
+        sorted_x = xi[order]
+        if np.any(sorted_x[1:] == sorted_x[:-1]):
+            raise ValueError(f"Tied observations in input column {i}; "
+                             "the rank estimator requires distinct inputs.")
+        ordered = centered[order]
+        numerator = np.sum(ordered[:-1] * ordered[1:], axis=0)
+        numerator += ordered[-1] * ordered[0]
+        indices[:, i] = np.divide(numerator, denominator,
+                                  out=np.full_like(numerator, np.nan),
+                                  where=denominator != 0)
+
+    return indices[0] if scalar_output else indices
