@@ -95,10 +95,10 @@ def compare(expected, raw, n, label):
     }
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--report", type=Path, required=True)
-    args = parser.parse_args()
+def reference_versions(backend):
+    """Query only the reference implementation selected for this run."""
+    if backend == "openturns":
+        return {"openturns_version": importlib.metadata.version("openturns")}
     r_version = subprocess.check_output(
         [
             "Rscript", "--vanilla", "-e",
@@ -107,12 +107,19 @@ def main():
         ],
         text=True,
     ).splitlines()
-    report = {
-        "scipy_version": scipy.__version__,
-        "numpy_version": np.__version__,
-        "openturns_version": importlib.metadata.version("openturns"),
+    return {
         "r_version": r_version[0],
         "r_sensitivity_version": r_version[1],
+    }
+
+
+def run_validation(backend):
+    report = {
+        "backend": backend,
+        "scipy_version": scipy.__version__,
+        "scipy_git_revision": scipy.version.git_revision,
+        "numpy_version": np.__version__,
+        **reference_versions(backend),
         "rtol": RTOL,
         "atol": ATOL,
         "cases": [],
@@ -122,6 +129,10 @@ def main():
             n, d = x.shape
             y2 = y[:, None] if y.ndim == 1 else y
             expected = np.atleast_2d(stats.sobol_rank(x, y))
+            if backend == "openturns":
+                raw = openturns_indices(x, y2)
+            else:
+                raw = r_indices(x, y2, Path(temp))
             row = {
                 "case": name,
                 "n": n,
@@ -129,22 +140,23 @@ def main():
                 "outputs": y2.shape[1],
                 "normalization_factor": n / (n - 1),
                 "scipy": expected.tolist(),
-                "openturns": compare(
-                    expected, openturns_indices(x, y2), n, f"{name}: OpenTURNS",
-                ),
-                "r_sensitivity": compare(
-                    expected, r_indices(x, y2, Path(temp)), n, f"{name}: R",
-                ),
+                "reference": compare(expected, raw, n, f"{name}: {backend}"),
             }
             report["cases"].append(row)
-            print(
-                f"{name}: OpenTURNS max error={row['openturns']['max_abs_error']:.3g}, "
-                f"R max error={row['r_sensitivity']['max_abs_error']:.3g}",
-                flush=True,
-            )
+            error = row["reference"]["max_abs_error"]
+            print(f"{name}: {backend} max error={error:.3g}", flush=True)
 
+    return report
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--backend", choices=("openturns", "r"), required=True)
+    parser.add_argument("--report", type=Path, required=True)
+    args = parser.parse_args()
+    report = run_validation(args.backend)
     args.report.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
-    print(f"All {len(report['cases'])} cross-validation cases passed.")
+    print(f"All {len(report['cases'])} {args.backend} cross-validation cases passed.")
 
 
 if __name__ == "__main__":

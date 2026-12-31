@@ -6,13 +6,21 @@ Keep it out of an upstream pull request.
 
 ## Checks
 
-A push to `sobol-rank-quality` runs two independent jobs:
+A push to `sobol-rank-quality` runs five jobs:
 
 - **Lint:** SciPy's own lint configuration and `spin lint` on the changes
   relative to the fork's `main`.
-- **Build and regression:** compile and install the exact revision with
-  Python 3.13 and system OpenBLAS on Linux; run the new rank tests and
-  the existing sensitivity analysis tests against the installed build.
+- **Build wheel:** compile the exact revision once with Python 3.13 and
+  system OpenBLAS on Linux; upload the SciPy wheel and its runtime
+  dependency wheels as a commit-named Actions artifact.
+- **Regression:** download the shared wheel bundle and run the new rank
+  tests and existing sensitivity analysis tests against the installed
+  build. Run the shipped test files in an isolated directory and load
+  SciPy's pytest hooks, coverage and timeout plugins explicitly.
+- **OpenTURNS cross-validation:** download the same bundle, install
+  only the OpenTURNS reference, and compare the seven paired samples.
+- **R cross-validation:** download the same bundle, install only
+  R and CRAN sensitivity, and compare the seven paired samples.
 - **Targeted coverage:** require at least 90% executable-line coverage
   for each of `sobol_rank` and `SobolRankResult.confidence_interval`.
   This threshold is separate from the coverage of the pre-existing
@@ -23,6 +31,13 @@ A push to `sobol-rank-quality` runs two independent jobs:
 - **ASV smoke:** run the sensitivity benchmark suite in quick mode.
   This checks that the benchmarks execute; noisy hosted-runner timings
   are not used as a speed-regression threshold.
+
+The two cross-validation matrix jobs and the regression job depend only
+on the successful wheel build, not on each other or on lint. Matrix
+fail-fast is disabled: a failure in one reference implementation does not
+cancel the other. Each job runs on its own clean runner, installs from
+the same downloaded wheel bundle, and does not compile SciPy again. A
+failed wheel build necessarily blocks all three dependent jobs.
 
 A green result is useful evidence, not a proof of statistical validity
 or portability. Full upstream CI, broader regression tests, numerical
@@ -48,8 +63,8 @@ does not run on changes to the feature branch by itself.
 
 ## Independent cross-library validation
 
-The workflow installs OpenTURNS 1.26 and the CRAN `sensitivity` 1.31.0
-package with R 4.5.2. It calls their public rank-based estimators
+In separate jobs, the workflow installs OpenTURNS 1.26 or the CRAN
+`sensitivity` 1.31.0 package with R 4.5.2. It calls their public rank-based estimators
 (`RankSobolSensitivityAlgorithm.getFirstOrderIndices` and
 `sensitivity::sobolrank` followed by `sensitivity::tell`) on the same
 paired observations as the installed SciPy function.
@@ -68,17 +83,21 @@ All corrected indices must agree within relative tolerance 2e-10 and
 absolute tolerance 2e-12. The two-point case ensures that omitting the
 normalization is readily detectable.
 
-The `sobol-rank-cross-validation` Actions artifact records package
-versions, dimensions, raw and corrected indices, and maximum absolute
-differences by case. Only the point estimators are compared here;
+The separate `sobol-rank-cross-validation-openturns` and
+`sobol-rank-cross-validation-r` Actions artifacts record the selected
+reference's version, SciPy Git revision, NumPy version, dimensions, raw
+and corrected indices, and maximum absolute differences by case. A report
+from a successful reference job is available even if the other job fails. Only the point estimators are compared here;
 statistical uncertainty, confidence intervals, tied inputs, and
 large-offset cancellation are not covered by this cross-library check.
 
-Run manually with the installed candidate SciPy, the pinned external
-packages and Rscript on PATH:
+Run either reference manually with the installed candidate SciPy and the
+corresponding pinned external package (Rscript on PATH for the R backend).
+Neither invocation requires the other reference package:
 
 ```bash
-python tools/quality/cross_validate_sobol_rank.py --report cross-validation.json
+python tools/quality/cross_validate_sobol_rank.py --backend openturns --report openturns.json
+python tools/quality/cross_validate_sobol_rank.py --backend r --report r.json
 ```
 
 Reference implementations (versioned source, for the normalization):

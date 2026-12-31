@@ -39,10 +39,10 @@ jobs:
       - name: Check changed files using SciPy's lint configuration
         run: spin lint --diff-against origin/main --no-cython
 
-  build-test:
-    name: Build, test, coverage, docs and benchmark smoke
+  build-wheel:
+    name: Build SciPy wheel once
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -58,48 +58,134 @@ jobs:
           sudo apt-get install -y --no-install-recommends gfortran g++ ninja-build \
             pkg-config libopenblas-dev liblapack-dev libgmp-dev libmpfr-dev \
             libsuitesparse-dev libmpc-dev
-      - name: Install testing tools
+      - name: Build SciPy and collect its runtime dependency wheels
         run: |
           python -m pip install --upgrade pip
-          python -m pip install --group test-core --group test-hypothesis \
-            --group optional-runtime-deps --group bench pytest-cov
-      - name: Build and install SciPy from this exact commit
-        run: python -m pip install . -v
+          python -m pip wheel . -v --wheel-dir "$RUNNER_TEMP/scipy-wheel"
+          sha256sum "$RUNNER_TEMP/scipy-wheel/"*.whl
+      - name: Upload the exact wheel and runtime dependencies
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: sobol-rank-wheel-${{ github.sha }}
+          path: ${{ runner.temp }}/scipy-wheel/*.whl
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  regression:
+    name: SciPy regression, coverage, docs and benchmark smoke
+    needs: build-wheel
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
+        with:
+          name: sobol-rank-wheel-${{ github.sha }}
+          path: ${{ runner.temp }}/scipy-wheel
+      - name: Install shared wheel, system libraries and testing tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgfortran5 \
+            libopenblas-dev liblapack-dev libgmp-dev libmpfr-dev \
+            libsuitesparse-dev libmpc-dev
+          python -m pip install --upgrade pip
+          python -m pip install --no-index --find-links "$RUNNER_TEMP/scipy-wheel" \
+            "$RUNNER_TEMP/scipy-wheel/"scipy-*.whl
+          python -c 'from importlib.metadata import version; print("numpy==" + version("numpy")); print("scipy==" + version("scipy"))' > "$RUNNER_TEMP/wheel-constraints.txt"
+          python -m pip install -c "$RUNNER_TEMP/wheel-constraints.txt" \
+            --group test-core --group test-hypothesis --group optional-runtime-deps \
+            --group bench pytest-cov
       - name: Run new and existing sensitivity-analysis tests
         working-directory: ${{ runner.temp }}
+        env:
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
         run: |
-          python -c "import scipy; print(scipy.__version__, scipy.__file__)"
+          # Avoid collection through the installed package's namespace. Use
+          # its actual shipped test files, with SciPy's own pytest hooks.
+          python -c 'import scipy; from scipy import stats; print(scipy.__version__, scipy.__file__); assert callable(stats.sobol_rank)'
           test_dir="$(python -c 'import pathlib, scipy; print(pathlib.Path(scipy.__file__).parent / "stats" / "tests")')"
-          python -m pytest -ra "$test_dir/test_sobol_rank.py" \
-            "$test_dir/test_sensitivity_analysis.py" \
+          mkdir -p "$RUNNER_TEMP/sobol-tests"
+          cp "$test_dir/test_sobol_rank.py" "$test_dir/test_sensitivity_analysis.py" "$RUNNER_TEMP/sobol-tests/"
+          python -m pytest -ra --import-mode=importlib \
+            -p scipy.conftest -p pytest_cov.plugin -p pytest_timeout \
+            "$RUNNER_TEMP/sobol-tests/test_sobol_rank.py" \
+            "$RUNNER_TEMP/sobol-tests/test_sensitivity_analysis.py" \
             --cov=scipy.stats._sensitivity_analysis --cov-report=term-missing \
             --cov-report=xml:coverage-sobol.xml --timeout=120
       - name: Enforce targeted coverage and run public API doctests
         working-directory: ${{ runner.temp }}
         run: python "$GITHUB_WORKSPACE/tools/quality/check_sobol_rank.py"
-      - name: Install OpenTURNS reference implementation
-        run: python -m pip install "openturns==1.26"
-      - uses: r-lib/actions/setup-r@1e03434f9fdf4224c0fdecbfa86c12cc9505979a
-        with:
-          r-version: "4.5.2"
-          use-public-rspm: true
-      - name: Install CRAN sensitivity reference implementation
-        run: |
-          Rscript -e 'install.packages("pak"); pak::pkg_install("sensitivity@1.31.0", ask=FALSE); stopifnot(as.character(utils::packageVersion("sensitivity")) == "1.31.0")'
-      - name: Cross-check first-order indices with OpenTURNS and R
-        working-directory: ${{ runner.temp }}
-        run: |
-          python "$GITHUB_WORKSPACE/tools/quality/cross_validate_sobol_rank.py" \
-            --report "$RUNNER_TEMP/sobol-rank-cross-validation.json"
-      - name: Upload the cross-validation report
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        with:
-          name: sobol-rank-cross-validation
-          path: ${{ runner.temp }}/sobol-rank-cross-validation.json
-          if-no-files-found: error
       - name: Run the sensitivity benchmark suite in quick mode
         working-directory: benchmarks
         run: |
           asv machine --yes
           asv run --python=same --quick --show-stderr --dry-run \
             --launch-method forkserver --bench 'sensitivity\.'
+
+  cross-validation:
+    name: Cross-validation (${{ matrix.reference }})
+    needs: build-wheel
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - reference: OpenTURNS
+            backend: openturns
+          - reference: R sensitivity
+            backend: r
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
+        with:
+          name: sobol-rank-wheel-${{ github.sha }}
+          path: ${{ runner.temp }}/scipy-wheel
+      - name: Install shared wheel and system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgfortran5 \
+            libopenblas-dev liblapack-dev libgmp-dev libmpfr-dev \
+            libsuitesparse-dev libmpc-dev
+          python -m pip install --upgrade pip
+          python -m pip install --no-index --find-links "$RUNNER_TEMP/scipy-wheel" \
+            "$RUNNER_TEMP/scipy-wheel/"scipy-*.whl
+          python -c 'from importlib.metadata import version; print("numpy==" + version("numpy")); print("scipy==" + version("scipy"))' > "$RUNNER_TEMP/wheel-constraints.txt"
+      - name: Install OpenTURNS reference implementation
+        if: matrix.backend == 'openturns'
+        run: python -m pip install -c "$RUNNER_TEMP/wheel-constraints.txt" "openturns==1.26"
+      - uses: r-lib/actions/setup-r@1e03434f9fdf4224c0fdecbfa86c12cc9505979a
+        if: matrix.backend == 'r'
+        with:
+          r-version: "4.5.2"
+          use-public-rspm: true
+      - name: Install CRAN sensitivity reference implementation
+        if: matrix.backend == 'r'
+        run: |
+          Rscript -e 'install.packages("pak"); pak::pkg_install("sensitivity@1.31.0", ask=FALSE); stopifnot(as.character(utils::packageVersion("sensitivity")) == "1.31.0")'
+      - name: Cross-check first-order indices
+        working-directory: ${{ runner.temp }}
+        env:
+          REFERENCE_BACKEND: ${{ matrix.backend }}
+        run: |
+          python "$GITHUB_WORKSPACE/tools/quality/cross_validate_sobol_rank.py" \
+            --backend "$REFERENCE_BACKEND" \
+            --report "$RUNNER_TEMP/sobol-rank-cross-validation-$REFERENCE_BACKEND.json"
+      - name: Upload this reference's cross-validation report
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: sobol-rank-cross-validation-${{ matrix.backend }}
+          path: ${{ runner.temp }}/sobol-rank-cross-validation-${{ matrix.backend }}.json
+          if-no-files-found: error
