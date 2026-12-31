@@ -1,0 +1,84 @@
+name: Sobol rank quality gate
+
+on:
+  push:
+    branches:
+      - sobol-rank-quality
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sobol-quality-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  OPENBLAS_NUM_THREADS: "1"
+  OMP_NUM_THREADS: "1"
+  MKL_NUM_THREADS: "1"
+
+jobs:
+  lint:
+    name: SciPy lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: "3.13"
+      - name: Install lint tools from SciPy's dependency groups
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install --group lint --group dev-cli
+      - name: Check changed files using SciPy's lint configuration
+        run: spin lint --diff-against origin/main --no-cython
+
+  build-test:
+    name: Build, test, coverage, docs and benchmark smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: recursive
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: "3.13"
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gfortran g++ ninja-build \
+            pkg-config libopenblas-dev liblapack-dev libgmp-dev libmpfr-dev \
+            libsuitesparse-dev libmpc-dev
+      - name: Install testing tools
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install --group test-core --group test-hypothesis \
+            --group optional-runtime-deps --group bench pytest-cov
+      - name: Build and install SciPy from this exact commit
+        run: python -m pip install . -v
+      - name: Run new and existing sensitivity-analysis tests
+        working-directory: ${{ runner.temp }}
+        run: |
+          python -c "import scipy; print(scipy.__version__, scipy.__file__)"
+          python -m pytest -ra --pyargs scipy.stats.tests.test_sobol_rank \
+            scipy.stats.tests.test_sensitivity_analysis \
+            --cov=scipy.stats._sensitivity_analysis --cov-report=term-missing \
+            --cov-report=xml:coverage-sobol.xml --timeout=120
+      - name: Enforce targeted coverage and run public API doctests
+        working-directory: ${{ runner.temp }}
+        run: python "$GITHUB_WORKSPACE/tools/quality/check_sobol_rank.py"
+      - name: Run the sensitivity benchmark suite in quick mode
+        working-directory: benchmarks
+        run: |
+          asv machine --yes
+          asv run --python=same --quick --show-stderr --dry-run \
+            --launch-method forkserver --bench 'sensitivity\.'
