@@ -1,6 +1,7 @@
 import numpy as np
 from numpy.testing import (assert_allclose, assert_array_equal, assert_equal,
-                           assert_raises, assert_warns)
+                           assert_raises)
+import pytest
 from scipy import stats
 from scipy.stats import ConstantInputWarning, DegenerateDataWarning
 
@@ -107,7 +108,7 @@ def test_negative_estimate_not_clipped():
 def test_constant_output():
     x = np.arange(6).reshape(3, 2)
     y = np.column_stack(([1, 1, 1], [1, 2, 3]))
-    with assert_warns(ConstantInputWarning):
+    with pytest.warns(ConstantInputWarning):
         res = stats.sobol_rank(x, y)
     assert_equal(res[0], [np.nan, np.nan])
     assert_allclose(res[1], stats.sobol_rank(x, y[:, 1]))
@@ -231,9 +232,9 @@ def test_confidence_interval_degenerate():
     rng = np.random.default_rng(195)
     x = rng.random((40, 2))
     y = np.column_stack((np.ones(40), rng.normal(size=40)))
-    with assert_warns(ConstantInputWarning):
+    with pytest.warns(ConstantInputWarning):
         res = stats.sobol_rank(x, y, return_result=True)
-    with assert_warns(DegenerateDataWarning):
+    with pytest.warns(DegenerateDataWarning):
         ci = res.confidence_interval(n_resamples=31, rng=871)
     assert_equal(ci.low[0], [np.nan, np.nan])
     assert_equal(ci.high[0], [np.nan, np.nan])
@@ -244,7 +245,7 @@ def test_confidence_interval_degenerate():
     z = np.zeros(40)
     z[0] = 1
     res = stats.sobol_rank(x, z, return_result=True)
-    with assert_warns(DegenerateDataWarning):
+    with pytest.warns(DegenerateDataWarning):
         ci = res.confidence_interval(n_resamples=31, subsample_size=4, rng=871)
     assert_equal(ci.low, [np.nan, np.nan])
     assert_equal(ci.high, [np.nan, np.nan])
