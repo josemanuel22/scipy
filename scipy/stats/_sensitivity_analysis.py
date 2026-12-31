@@ -800,6 +800,18 @@ def sobol_rank(x, y):
     :math:`O(n\log n)` time per variable. All indices use the same
     `n` model evaluations, in contrast to pick-freeze designs [2]_.
 
+    By the law of total variance, the first-order index can also be
+    expressed in terms of the residual variance:
+
+    .. math::
+
+        S_i = 1 - \frac{\mathbb{E}[\operatorname{Var}(Y\mid X_i)]}
+                         {\operatorname{Var}(Y)}.
+
+    Devroye et al. [3]_ study a related nearest-neighbor estimator of
+    the residual variance. The estimator implemented here is the cyclic
+    rank-based estimator of [1]_.
+
     The assumptions for consistency and asymptotic normality are
     discussed in [1]_. Although the population indices are between zero
     and one, finite-sample estimates can be negative, and the sum of
@@ -822,6 +834,10 @@ def sobol_rank(x, y):
            "Statistical inference for Sobol pick-freeze Monte Carlo method",
            Statistics 50(4), 881-902, 2016.
            :doi:`10.1080/02331888.2015.1105803`
+    .. [3] L. Devroye, L. Györfi, G. Lugosi and H. Walk, "A nearest
+           neighbor estimate of the residual variance", Electronic
+           Journal of Statistics 12(1), 1752-1778, 2018.
+           :doi:`10.1214/18-EJS1438`
 
     Examples
     --------
