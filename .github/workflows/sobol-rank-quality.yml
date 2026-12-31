@@ -69,13 +69,34 @@ jobs:
         working-directory: ${{ runner.temp }}
         run: |
           python -c "import scipy; print(scipy.__version__, scipy.__file__)"
-          python -m pytest -ra --pyargs scipy.stats.tests.test_sobol_rank \
-            scipy.stats.tests.test_sensitivity_analysis \
+          test_dir="$(python -c 'import pathlib, scipy; print(pathlib.Path(scipy.__file__).parent / "stats" / "tests")')"
+          python -m pytest -ra "$test_dir/test_sobol_rank.py" \
+            "$test_dir/test_sensitivity_analysis.py" \
             --cov=scipy.stats._sensitivity_analysis --cov-report=term-missing \
             --cov-report=xml:coverage-sobol.xml --timeout=120
       - name: Enforce targeted coverage and run public API doctests
         working-directory: ${{ runner.temp }}
         run: python "$GITHUB_WORKSPACE/tools/quality/check_sobol_rank.py"
+      - name: Install OpenTURNS reference implementation
+        run: python -m pip install "openturns==1.26"
+      - uses: r-lib/actions/setup-r@1e03434f9fdf4224c0fdecbfa86c12cc9505979a
+        with:
+          r-version: "4.5.2"
+          use-public-rspm: true
+      - name: Install CRAN sensitivity reference implementation
+        run: |
+          Rscript -e 'install.packages("pak"); pak::pkg_install("sensitivity@1.31.0", ask=FALSE); stopifnot(as.character(utils::packageVersion("sensitivity")) == "1.31.0")'
+      - name: Cross-check first-order indices with OpenTURNS and R
+        working-directory: ${{ runner.temp }}
+        run: |
+          python "$GITHUB_WORKSPACE/tools/quality/cross_validate_sobol_rank.py" \
+            --report "$RUNNER_TEMP/sobol-rank-cross-validation.json"
+      - name: Upload the cross-validation report
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: sobol-rank-cross-validation
+          path: ${{ runner.temp }}/sobol-rank-cross-validation.json
+          if-no-files-found: error
       - name: Run the sensitivity benchmark suite in quick mode
         working-directory: benchmarks
         run: |
