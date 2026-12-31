@@ -127,6 +127,7 @@ py3.install_sources([
     '_entropy.py',
     '_finite_differences.py',
     '_fit.py',
+    '_hill.py',
     '_hypotests.py',
     '_kde.py',
     '_ksstats.py',

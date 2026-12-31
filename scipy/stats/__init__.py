@@ -270,6 +270,7 @@ Summary statistics
    mvsdist
    entropy
    differential_entropy
+   hill_estimator    -- Hill estimate of the extreme value index
    median_abs_deviation
 
 Frequency statistics
@@ -630,6 +631,7 @@ from ._circstats import *
 from ._resampling import (bootstrap, monte_carlo_test, permutation_test, power,
                           MonteCarloMethod, PermutationMethod, BootstrapMethod)
 from ._entropy import *
+from ._hill import hill_estimator
 from ._hypotests import *
 from ._page_trend_test import page_trend_test
 from ._mannwhitneyu import mannwhitneyu
