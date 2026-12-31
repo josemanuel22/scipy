@@ -11,6 +11,15 @@ Timing the estimators on precomputed outputs excludes model evaluations
 and sample generation; end-to-end timings include both. The accuracy
 benchmark measures first-order RMSE over independent repetitions with
 the same evaluation budget, not the same base sample size.
+
+The target-cost benchmark estimates the smallest tested budget giving
+an empirical RMSE at or below 0.01, 0.005 or 0.001. The grid consists of
+power-of-two Saltelli base sizes from 64 to 16384, with the corresponding
+matched evaluation budgets for the rank estimator. No interpolation
+or extrapolation is used. A target that is not reached is recorded as
+NaN for its cost, with a separate indicator and the maximum tested
+budget. The estimates are based on 16 independent repetitions per
+budget; they are not guarantees of the population RMSE.
 """
 
 import numpy as np
@@ -159,13 +168,74 @@ class SobolIndexAccuracy(Benchmark):
         _check_method(method)
         d, self.model, self.truth = _accuracy_problem(problem)
         self.dists = [stats.uniform()] * d
-        self.rank_n = n * (d + 2)
 
     def track_rmse(self, method, problem, n):
-        squared_errors = []
-        for seed in range(16):
-            rng = np.random.default_rng(220726 + seed)
-            indices = _estimate(method, self.dists, n, self.rank_n,
-                                self.model, rng)
-            squared_errors.append((indices - self.truth)**2)
-        return np.sqrt(np.mean(squared_errors))
+        return _first_order_rmse(method, self.dists, n, self.model, self.truth)
+
+
+def _first_order_rmse(method, dists, n, model, truth):
+    rank_n = n * (len(dists) + 2)
+    squared_errors = []
+    for seed in range(16):
+        rng = np.random.default_rng(220726 + seed)
+        indices = _estimate(method, dists, n, rank_n, model, rng)
+        squared_errors.append((indices - truth)**2)
+    return np.sqrt(np.mean(squared_errors))
+
+
+def _evaluations_for_target(budgets, errors, target):
+    # The empirical RMSE can be nonmonotone, so use the first tested
+    # budget satisfying the threshold rather than interpolating a curve.
+    hits = np.flatnonzero(errors <= target)
+    return int(budgets[hits[0]]) if hits.size else np.nan
+
+
+class SobolIndexTargetCost(Benchmark):
+    param_names = ["method", "problem", "target_rmse"]
+    params = [
+        ["rank", "pick_freeze"],
+        ["additive", "ishigami", "g_function"],
+        [0.01, 0.005, 0.001],
+    ]
+
+    def setup_cache(self):
+        # Reuse each RMSE curve across all three targets and metrics.
+        ns = 2**np.arange(6, 15)
+        curves = {}
+        for method in self.params[0]:
+            try:
+                _check_method(method)
+            except NotImplementedError:
+                continue
+            for problem in self.params[1]:
+                d, model, truth = _accuracy_problem(problem)
+                dists = [stats.uniform()] * d
+                errors = np.array([
+                    _first_order_rmse(method, dists, int(n), model, truth)
+                    for n in ns
+                ])
+                budgets = ns * (d + 2)
+                curves[method, problem] = (budgets, errors)
+        return curves
+
+    setup_cache.timeout = 300
+
+    def setup(self, curves, method, problem, target_rmse):
+        _check_method(method)
+        self.budgets, self.errors = curves[method, problem]
+
+    def track_evaluations_to_target(self, curves, method, problem, target_rmse):
+        return _evaluations_for_target(self.budgets, self.errors, target_rmse)
+
+    track_evaluations_to_target.unit = "evaluations"
+
+    def track_target_reached(self, curves, method, problem, target_rmse):
+        return int(np.any(self.errors <= target_rmse))
+
+    def track_budget_limit(self, curves, method, problem, target_rmse):
+        return int(self.budgets[-1])
+
+    track_budget_limit.unit = "evaluations"
+
+    def track_rmse_at_limit(self, curves, method, problem, target_rmse):
+        return float(self.errors[-1])
