@@ -198,6 +198,7 @@ python_sources = [
   '__init__.pxd',
   '_add_newdocs.py',
   '_basic.py',
+  '_bernstein.py',
   '_ellip_harm.py',
   '_fastgl.py',
   '_input_validation.py',

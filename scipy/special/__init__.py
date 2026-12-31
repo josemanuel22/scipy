@@ -588,6 +588,15 @@ arithmetic, and lose information of the original orthogonal polynomial.
    values, the ``eval_*`` functions should be used instead.
 
 
+Dual polynomial bases
+---------------------
+
+.. autosummary::
+   :toctree: generated/
+
+   eval_dual_bernstein -- Evaluate a dual Bernstein polynomial at a point.
+
+
 Hypergeometric functions
 ------------------------
 
@@ -818,6 +827,7 @@ from ._multiufuncs import *
 
 from . import _orthogonal
 from ._orthogonal import *
+from ._bernstein import eval_dual_bernstein
 
 from ._spherical_bessel import (
     spherical_jn,
@@ -856,6 +866,7 @@ __all__ += [
     'mathieu_sem',
     'poisson_binom_cdf',
     'polygamma',
+    'eval_dual_bernstein',
 ]
 
 from scipy._lib._testutils import PytestTester

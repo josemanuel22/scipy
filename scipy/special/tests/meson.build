@@ -3,6 +3,7 @@ python_sources = [
   'cython_abi_signatures.json',
   'test_basic.py',
   'test_bdtr.py',
+  'test_bernstein.py',
   'test_boxcox.py',
   'test_cdflib.py',
   'test_cdft_asymptotic.py',
