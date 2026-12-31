@@ -6,7 +6,8 @@ Keep it out of an upstream pull request.
 
 ## Checks
 
-A push to `sobol-rank-quality` runs five jobs:
+A push to `sobol-rank-quality` runs the main quality checks and a
+platform/Python compatibility matrix:
 
 - **Lint:** SciPy's own lint configuration and `spin lint` on the changes
   relative to the fork's `main`.
@@ -32,12 +33,13 @@ A push to `sobol-rank-quality` runs five jobs:
   This checks that the benchmarks execute; noisy hosted-runner timings
   are not used as a speed-regression threshold.
 
-The two cross-validation matrix jobs and the regression job depend only
+The two cross-validation matrix jobs, regression job, and Linux/Python
+3.13 compatibility job depend only
 on the successful wheel build, not on each other or on lint. Matrix
 fail-fast is disabled: a failure in one reference implementation does not
 cancel the other. Each job runs on its own clean runner, installs from
 the same downloaded wheel bundle, and does not compile SciPy again. A
-failed wheel build necessarily blocks all three dependent jobs.
+failed wheel build necessarily blocks these dependent jobs. The other platform/Python builds run independently.
 
 A green result is useful evidence, not a proof of statistical validity
 or portability. Full upstream CI, broader regression tests, numerical
@@ -107,3 +109,52 @@ Reference implementations (versioned source, for the normalization):
 
 These external packages are validation-only dependencies, not proposed
 runtime or test dependencies of upstream SciPy.
+
+
+## Python, NumPy and operating-system compatibility
+
+The current upstream branch declares Python >= 3.13 in `pyproject.toml`;
+Python 3.12 is intentionally excluded because it cannot install this
+revision. The supported matrix implemented here is:
+
+| Operating system / architecture | Python | Minimum NumPy | Other NumPy |
+| --- | --- | --- | --- |
+| Linux x86_64 | 3.13 | 2.1.3 | latest stable compatible |
+| Linux x86_64 | 3.14 | 2.3.4 | latest stable compatible |
+| macOS ARM64 | 3.13 | 2.1.3 | latest stable compatible |
+| macOS ARM64 | 3.14 | 2.3.4 | latest stable compatible |
+| Windows x64 | 3.13 | 2.1.3 | latest stable compatible |
+| Windows x64 | 3.14 | 2.3.4 | latest stable compatible |
+
+NumPy 2.1.3 is the project's minimum dependency. NumPy 2.3.4 is
+the conservative minimum for Python 3.14 in this matrix: it is the
+first NumPy release based on the final Python 3.14.0 release
+(earlier 2.3.x releases targeted prereleases).
+
+Each operating-system/Python combination produces one wheel, not one
+wheel per NumPy version. Linux/Python 3.13 reuses the main build
+artifact. The other five combinations use SciPy's upstream pinned
+cibuildwheel, OpenBLAS, and wheel-repair tooling. The two NumPy versions
+are installed in distinct temporary virtual environments; the
+same prebuilt SciPy wheel is installed without dependencies or a
+second compilation. If the minimum-version test fails, the
+latest-version test still runs. Other matrix entries are not cancelled
+if one fails. The compatibility matrix does not run the full SciPy test
+suite or compare R/OpenTURNS on every platform, only the new and existing
+sensitivity-analysis tests on the six combinations.
+
+Before running tests, `diagnose_sobol_rank.py` checks `pip check`,
+the package import locations, exact Git revision in CI, and a known
+two-point rank-index result. It records Python, NumPy and SciPy versions,
+paths, compiled extension locations, build configuration, runtime BLAS
+details and native linkage where available. If checking or testing
+fails, diagnostics are also collected in a fresh process so the
+original error remains visible. This applies to the primary regression
+and reference jobs as well as the compatibility checks.
+
+Each compatibility combination publishes the compiled wheel for seven
+days, even if a numerical test fails after building it. The original
+workflow for an earlier commit is not cancelled by a push to a new
+commit. New runs may take longer and consume more runner time. Linux
+uses x86_64, macOS uses ARM64, and Windows uses x64; this is not coverage
+of every architecture or of all upstream SciPy configurations.
