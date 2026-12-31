@@ -2,7 +2,7 @@ import numpy as np
 from numpy.testing import (assert_allclose, assert_array_equal, assert_equal,
                            assert_raises, assert_warns)
 from scipy import stats
-from scipy.stats import ConstantInputWarning
+from scipy.stats import ConstantInputWarning, DegenerateDataWarning
 
 
 def _reference(x, y):
@@ -140,3 +140,129 @@ def test_invalid_input():
                  ([1, 2], [1+1j, 2+1j]), (['a', 'b'], [1, 2])]:
         with assert_raises(ValueError):
             stats.sobol_rank(x, y)
+
+
+def test_confidence_interval_reference():
+    rng = np.random.default_rng(1284)
+    x = rng.random((50, 2))
+    y = rng.normal(size=50)
+    b, B, confidence = 15, 41, 0.9
+    res = stats.sobol_rank(x, y, return_result=True)
+    ref = np.array([_reference(col, y) for col in x.T])
+    assert_allclose(res.first_order, ref, atol=1e-14)
+    ci = res.confidence_interval(confidence, method="equal_tailed",
+                                 n_resamples=B, subsample_size=b, rng=391)
+    rng = np.random.default_rng(391)
+    subsamples = []
+    for _ in range(B):
+        idx = rng.choice(len(y), size=b, replace=False)
+        subsamples.append([_reference(col[idx], y[idx]) for col in x.T])
+    errors = np.sqrt(b/len(y)) * (np.asarray(subsamples) - ref)
+    qlo, qhi = np.quantile(errors, [0.05, 0.95], axis=0)
+    assert_allclose(ci.low, ref - qhi, atol=1e-14)
+    assert_allclose(ci.high, ref - qlo, atol=1e-14)
+
+    symmetric = res.confidence_interval(confidence, n_resamples=B,
+                                        subsample_size=b, rng=391)
+    radius = np.quantile(np.abs(errors), confidence, axis=0)
+    assert_allclose(symmetric.low, ref - radius, atol=1e-14)
+    assert_allclose(symmetric.high, ref + radius, atol=1e-14)
+
+
+def test_confidence_interval_multioutput():
+    rng = np.random.default_rng(838)
+    x = rng.random((100, 3))
+    y = rng.normal(size=(100, 2))
+    res = stats.sobol_rank(x, y, return_result=True)
+    ci = res.confidence_interval(n_resamples=41, rng=975)
+    assert_equal(ci.low.shape, (2, 3))
+    assert_equal(ci.high.shape, (2, 3))
+    for j in range(2):
+        single = stats.sobol_rank(x, y[:, j], return_result=True)
+        other = single.confidence_interval(n_resamples=41, rng=975)
+        assert_allclose(ci.low[j], other.low, atol=1e-14)
+        assert_allclose(ci.high[j], other.high, atol=1e-14)
+
+
+def test_confidence_interval_result_opt_in():
+    rng = np.random.default_rng(1243)
+    x = rng.random((100, 2))
+    y = rng.normal(size=100)
+    expected = stats.sobol_rank(x, y)
+    assert isinstance(expected, np.ndarray)
+    res = stats.sobol_rank(x, y, return_result=True)
+    assert_allclose(res.first_order, expected)
+    reference = res.confidence_interval(n_resamples=31, rng=311)
+    # Subsequent changes to caller-owned data do not change the interval.
+    x[:] = 0
+    y[:] = 0
+    ci = res.confidence_interval(n_resamples=31, rng=311)
+    assert_array_equal(ci.low, reference.low)
+    assert_array_equal(ci.high, reference.high)
+
+
+def test_confidence_interval_default_subsample_size():
+    rng = np.random.default_rng(954)
+    x = rng.random((100, 2))
+    y = rng.normal(size=100)
+    res = stats.sobol_rank(x, y, return_result=True)
+    reference = res.confidence_interval(n_resamples=31,
+                                        subsample_size=int(len(x)**0.7),
+                                        rng=321)
+    ci = res.confidence_interval(n_resamples=31, rng=np.random.default_rng(321))
+    assert_array_equal(ci.low, reference.low)
+    assert_array_equal(ci.high, reference.high)
+
+
+def test_confidence_interval_affine_invariance():
+    rng = np.random.default_rng(674)
+    x = rng.random((100, 2))
+    y = rng.integers(-10, 11, size=100)
+    ref = stats.sobol_rank(x, y, return_result=True)
+    # The result must retain the original large integer observations.
+    transformed = stats.sobol_rank(x, y + 2**60, return_result=True)
+    ci = ref.confidence_interval(n_resamples=41, rng=913)
+    other = transformed.confidence_interval(n_resamples=41, rng=913)
+    assert_allclose(ci.low, other.low, atol=1e-14)
+    assert_allclose(ci.high, other.high, atol=1e-14)
+
+
+def test_confidence_interval_degenerate():
+    rng = np.random.default_rng(195)
+    x = rng.random((40, 2))
+    y = np.column_stack((np.ones(40), rng.normal(size=40)))
+    with assert_warns(ConstantInputWarning):
+        res = stats.sobol_rank(x, y, return_result=True)
+    with assert_warns(DegenerateDataWarning):
+        ci = res.confidence_interval(n_resamples=31, rng=871)
+    assert_equal(ci.low[0], [np.nan, np.nan])
+    assert_equal(ci.high[0], [np.nan, np.nan])
+    assert np.all(np.isfinite(ci.low[1]))
+    assert np.all(ci.low[1] <= ci.high[1])
+
+    # The full response is nonconstant, but some subsamples are constant.
+    z = np.zeros(40)
+    z[0] = 1
+    res = stats.sobol_rank(x, z, return_result=True)
+    with assert_warns(DegenerateDataWarning):
+        ci = res.confidence_interval(n_resamples=31, subsample_size=4, rng=871)
+    assert_equal(ci.low, [np.nan, np.nan])
+    assert_equal(ci.high, [np.nan, np.nan])
+
+
+def test_confidence_interval_validation():
+    x = np.arange(10)
+    y = x**2
+    res = stats.sobol_rank(x, y, return_result=True)
+    for kwargs in [dict(confidence_level=0), dict(confidence_level=1),
+                   dict(confidence_level=np.nan), dict(n_resamples=1),
+                   dict(n_resamples=2.5), dict(subsample_size=3),
+                   dict(subsample_size=10), dict(subsample_size=6.5),
+                   dict(method="unknown")]:
+        with assert_raises(ValueError):
+            res.confidence_interval(**kwargs)
+    with assert_raises(ValueError):
+        stats.sobol_rank(x, y, return_result="yes")
+    res = stats.sobol_rank(x[:4], y[:4], return_result=True)
+    with assert_raises(ValueError):
+        res.confidence_interval()

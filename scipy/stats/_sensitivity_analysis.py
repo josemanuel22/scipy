@@ -1,5 +1,6 @@
 import inspect
-from dataclasses import dataclass
+import operator
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 from collections.abc import Callable
 import warnings
@@ -9,7 +10,7 @@ import numpy as np
 from scipy.stats._common import ConfidenceInterval
 from scipy.stats._qmc import _never_uses_global_rng, check_random_state
 from scipy.stats._resampling import BootstrapResult, bootstrap
-from scipy.stats._warnings_errors import ConstantInputWarning
+from scipy.stats._warnings_errors import ConstantInputWarning, DegenerateDataWarning
 from scipy.stats import qmc
 from scipy._lib._array_api import xp_capabilities
 from scipy._lib._util import _transition_to_rng
@@ -733,8 +734,161 @@ def sobol_indices(
     return SobolResult(**res)
 
 
+@dataclass
+class SobolRankResult:
+    """Rank-based first-order Sobol' estimates and their inference."""
+
+    first_order: np.ndarray
+    _x: np.ndarray = field(repr=False)
+    _y: np.ndarray = field(repr=False)
+
+    def confidence_interval(self, confidence_level=0.95, *,
+                            method="symmetric", n_resamples=999,
+                            subsample_size=None, rng=None):
+        r"""Pointwise confidence intervals by subsampling.
+
+        Parameters
+        ----------
+        confidence_level : float, default: 0.95
+            Confidence level of each interval, strictly between 0 and 1.
+        method : {'symmetric', 'equal_tailed'}, default: 'symmetric'
+            Use a symmetric interval centered at the full-sample estimate,
+            or invert the equal-tailed quantiles of the subsampling errors.
+        n_resamples : int, default: 999
+            Number of randomly drawn subsamples. Each subsample is drawn
+            uniformly without replacement, independently of other subsamples.
+            Must be at least two; larger values reduce Monte Carlo error.
+        subsample_size : int, optional
+            Number of paired observations in each subsample. Must be at least
+            four and less than the number of observations. The default is
+            max(4, floor(n**0.7)), where n is the original sample size.
+            This is a heuristic, not a generally optimal choice.
+        rng : int or numpy.random.Generator, optional
+            Random number generator or seed used to draw subsamples.
+            If None, a new generator is initialized from system entropy.
+
+        Returns
+        -------
+        ci : ConfidenceInterval
+            Object with attributes 'low' and 'high', each an array with the
+            same shape as the first-order estimates.
+
+        Warns
+        -----
+        DegenerateDataWarning
+            At least one interval is undefined because its subsampling
+            distribution is constant or contains undefined estimates.
+            The corresponding interval endpoints are NaN.
+
+        Notes
+        -----
+        Subsampling [1]_ avoids creating ties in the inputs through
+        repeated observations. Let :math:`\widehat S_n` be the full-sample
+        estimate and :math:`\widehat S_{b,j}` the estimate from subsample
+        :math:`j` of size :math:`b`. Define the subsampling errors
+
+        .. math::
+
+            e_j = \sqrt{b/n}(\widehat S_{b,j}-\widehat S_n).
+
+        Let :math:`\alpha` be one minus the confidence level. The symmetric
+        interval uses the :math:`(1-\alpha)`-quantile :math:`q` of the
+        absolute errors :math:`|e_j|`:
+
+        .. math::
+
+            [\widehat S_n-q,\widehat S_n+q].
+
+        For the equal-tailed interval, let :math:`q_p` be the p-quantile
+        of the signed errors. The resulting interval is
+
+        .. math::
+
+            [\widehat S_n-q_{1-\alpha/2},\widehat S_n-q_{\alpha/2}].
+
+        The intervals are not clipped to [0, 1].
+
+        This is an asymptotic procedure for IID observations when the
+        root-n centered estimator has a continuous, nondegenerate limiting
+        distribution and the subsample size tends to infinity with
+        :math:`b/n\to 0`. These conditions do not hold for all models or
+        all data sets, in particular when the asymptotic variance vanishes.
+        Finite-sample coverage is not guaranteed. The intervals are
+        marginal, not simultaneous across multiple inputs or outputs,
+        and are sensitive to the subsample size.
+
+        References
+        ----------
+        .. [1] D. N. Politis and J. P. Romano, "Large Sample Confidence
+               Regions Based on Subsamples under Minimal Assumptions",
+               Annals of Statistics 22(4), 2031-2050, 1994.
+               :doi:`10.1214/aos/1176325770`
+        """
+        confidence_level = float(confidence_level)
+        if not 0 < confidence_level < 1:
+            raise ValueError("`confidence_level` must be strictly between 0 and 1.")
+        if method not in ("symmetric", "equal_tailed"):
+            raise ValueError("`method` must be 'symmetric' or 'equal_tailed'.")
+
+        n = len(self._x)
+        if n < 5:
+            raise ValueError("At least five observations are required for "
+                             "subsampling confidence intervals.")
+        try:
+            n_resamples = operator.index(n_resamples)
+        except TypeError as exc:
+            raise ValueError("`n_resamples` must be an integer.") from exc
+        if n_resamples < 2:
+            raise ValueError("`n_resamples` must be at least two.")
+
+        if subsample_size is None:
+            b = max(4, int(n**0.7))
+        else:
+            try:
+                b = operator.index(subsample_size)
+            except TypeError as exc:
+                raise ValueError("`subsample_size` must be an integer.") from exc
+        if not 4 <= b < n:
+            raise ValueError("`subsample_size` must be at least four and "
+                             "less than the number of observations.")
+
+        rng = np.random.default_rng(rng)
+        estimate = self.first_order.ravel()
+        samples = np.empty((n_resamples, estimate.size), dtype=estimate.dtype)
+        # Recompute the rank estimator on each paired subsample. Ties
+        # cannot be introduced by sampling without replacement.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", ConstantInputWarning)
+            for i in range(n_resamples):
+                idx = rng.choice(n, size=b, replace=False)
+                samples[i] = sobol_rank(self._x[idx], self._y[idx]).ravel()
+
+        valid = np.isfinite(estimate) & np.all(np.isfinite(samples), axis=0)
+        valid[valid] = np.ptp(samples[:, valid], axis=0) > 0
+        low = np.full_like(estimate, np.nan)
+        high = np.full_like(estimate, np.nan)
+        if np.any(valid):
+            errors = np.sqrt(b/n) * (samples[:, valid] - estimate[valid])
+            if method == "symmetric":
+                radius = np.quantile(np.abs(errors), confidence_level, axis=0)
+                low[valid] = estimate[valid] - radius
+                high[valid] = estimate[valid] + radius
+            else:
+                alpha = 1 - confidence_level
+                q_low, q_high = np.quantile(errors, [alpha/2, 1-alpha/2], axis=0)
+                low[valid] = estimate[valid] - q_high
+                high[valid] = estimate[valid] - q_low
+        if not np.all(valid):
+            warnings.warn("Some subsampling distributions are degenerate; "
+                          "the corresponding intervals are undefined.",
+                          DegenerateDataWarning, stacklevel=2)
+
+        shape = self.first_order.shape
+        return ConfidenceInterval(low.reshape(shape), high.reshape(shape))
+
+
 @xp_capabilities(np_only=True, reason="Uses NumPy sorting and validation.")
-def sobol_rank(x, y):
+def sobol_rank(x, y, *, return_result=False):
     r"""Estimate first-order Sobol' indices from paired sample data.
 
     Compute first-order global sensitivity indices using the rank-based
@@ -753,13 +907,19 @@ def sobol_rank(x, y):
         Real, finite model outputs paired with the rows of `x`. If there are
         multiple output variables, indices are computed separately for
         each of the `s` columns.
+    return_result : bool, default: False
+        If True, return a result object retaining copies of the input data,
+        with a method for computing subsampling confidence intervals.
 
     Returns
     -------
-    first_order : ndarray
+    res : ndarray or SobolRankResult
         Estimated first-order Sobol' indices, of shape (d,) for
         one-dimensional `y` or (s, d) for two-dimensional `y`.
         A constant output has undefined indices, so its entries are NaN.
+        If `return_result` is True, the estimates are available in the
+        `first_order` attribute of the result, and confidence intervals
+        can be obtained with its `confidence_interval` method.
 
     Warns
     -----
@@ -820,9 +980,12 @@ def sobol_rank(x, y):
 
     Tied input observations are rejected because their ordering is not
     defined by continuous ranks. Output ties are allowed. The function
-    does not provide confidence intervals, interaction or total-order
-    indices. For dependent inputs, the ratios of conditional variances
-    need not obey the independent-input Sobol' variance decomposition.
+    does not provide interaction or total-order indices. Pointwise
+    subsampling confidence intervals [4]_ are available when
+    `return_result=True`, under the conditions described in the
+    result's `confidence_interval` method. For dependent inputs, the ratios
+    of conditional variances need not obey the independent-input Sobol'
+    variance decomposition.
 
     References
     ----------
@@ -838,6 +1001,10 @@ def sobol_rank(x, y):
            neighbor estimate of the residual variance", Electronic
            Journal of Statistics 12(1), 1752-1778, 2018.
            :doi:`10.1214/18-EJS1438`
+    .. [4] D. N. Politis and J. P. Romano, "Large Sample Confidence
+           Regions Based on Subsamples under Minimal Assumptions",
+           Annals of Statistics 22(4), 2031-2050, 1994.
+           :doi:`10.1214/aos/1176325770`
 
     Examples
     --------
@@ -852,6 +1019,15 @@ def sobol_rank(x, y):
     >>> y = x[:, 0] + 2*x[:, 1]
     >>> np.allclose(sobol_rank(x, y), [0.2, 0.8, 0.0], atol=0.03)
     True
+
+    Confidence intervals can be calculated from the same paired sample,
+    without further model evaluations. Here, we request a result object
+    and a 95% pointwise interval for each first-order index.
+
+    >>> res = sobol_rank(x, y, return_result=True)
+    >>> ci = res.confidence_interval(rng=42, n_resamples=199)
+    >>> ci.low.shape, ci.high.shape
+    ((3,), (3,))
 
     Multiple outputs can be analyzed with the same input sample.
 
@@ -875,6 +1051,10 @@ def sobol_rank(x, y):
         raise ValueError("`x` and `y` must contain real-valued observations.")
     if not np.all(np.isfinite(x)) or not np.all(np.isfinite(y)):
         raise ValueError("`x` and `y` must contain only finite values.")
+
+    if not isinstance(return_result, (bool, np.bool_)):
+        raise ValueError("`return_result` must be a boolean.")
+    y_original = y[:, 0] if scalar_output else y
 
     # Removing a common origin before scaling preserves differences
     # between nearly equal, large outputs. If the subtraction overflows
@@ -919,4 +1099,7 @@ def sobol_rank(x, y):
                                   out=np.full_like(numerator, np.nan),
                                   where=denominator != 0)
 
-    return indices[0] if scalar_output else indices
+    first_order = indices[0] if scalar_output else indices
+    if return_result:
+        return SobolRankResult(first_order, x.copy(), y_original.copy())
+    return first_order

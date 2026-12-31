@@ -239,3 +239,60 @@ class SobolIndexTargetCost(Benchmark):
 
     def track_rmse_at_limit(self, curves, method, problem, target_rmse):
         return float(self.errors[-1])
+
+
+class SobolRankIntervalCoverage(Benchmark):
+    """Descriptive marginal coverage of nominal 95% subsampling intervals."""
+
+    param_names = ["method", "problem", "n"]
+    params = [
+        ["symmetric", "equal_tailed"],
+        ["additive", "ishigami"],
+        [1024, 4096],
+    ]
+
+    def setup_cache(self):
+        # Skip revisions without the result object.
+        try:
+            stats.sobol_rank(np.arange(5), np.arange(5), return_result=True)
+        except (AttributeError, TypeError):
+            return {}
+
+        results = {}
+        for method in self.params[0]:
+            for problem in self.params[1]:
+                d, model, truth = _accuracy_problem(problem)
+                for n in self.params[2]:
+                    covered, widths = [], []
+                    for rep in range(64):
+                        rng = np.random.default_rng(81530 + rep)
+                        x = rng.random((n, d))
+                        y = model(x.T)
+                        res = stats.sobol_rank(x, y, return_result=True)
+                        ci = res.confidence_interval(method=method,
+                                                     n_resamples=199, rng=rng)
+                        # Undefined intervals do not cover the parameter.
+                        covered.append((ci.low <= truth) & (truth <= ci.high))
+                        widths.append(ci.high - ci.low)
+                    results[method, problem, n] = (
+                        np.mean(covered, axis=0), np.asarray(widths))
+        return results
+
+    setup_cache.timeout = 300
+
+    def setup(self, results, method, problem, n):
+        if (method, problem, n) not in results:
+            raise NotImplementedError("Subsampling confidence intervals unavailable")
+        self.coverage, self.widths = results[method, problem, n]
+
+    def track_mean_marginal_coverage(self, results, method, problem, n):
+        return float(np.mean(self.coverage))
+
+    def track_worst_marginal_coverage(self, results, method, problem, n):
+        return float(np.min(self.coverage))
+
+    def track_mean_width(self, results, method, problem, n):
+        return float(np.nanmean(self.widths))
+
+    def track_fraction_defined(self, results, method, problem, n):
+        return float(np.mean(np.isfinite(self.widths)))
