@@ -23,7 +23,8 @@ platform/Python compatibility matrix:
 - **R cross-validation:** download the same bundle, install only
   R and CRAN sensitivity, and compare the seven paired samples.
 - **Targeted coverage:** require at least 90% executable-line coverage
-  for each of `sobol_rank` and `SobolRankResult.confidence_interval`.
+  for the public entry point, numerical core, confidence interval wrapper
+  and subsampling method.
   This threshold is separate from the coverage of the pre-existing
   sensitivity-analysis module. The workflow prints the missing lines
   if the threshold is not met.
@@ -89,9 +90,14 @@ The separate `sobol-rank-cross-validation-openturns` and
 `sobol-rank-cross-validation-r` Actions artifacts record the selected
 reference's version, SciPy Git revision, NumPy version, dimensions, raw
 and corrected indices, and maximum absolute differences by case. A report
-from a successful reference job is available even if the other job fails. Only the point estimators are compared here;
-statistical uncertainty, confidence intervals, tied inputs, and
-large-offset cancellation are not covered by this cross-library check.
+from a successful reference job is available even if the other job fails. The aggregate also is checked against OpenTURNS, and against a variance-
+weighted combination of R's marginal estimators. On a multivariate case,
+seven exactly matched subsample draws compare the raw distributions and
+derived uncertainty diagnostics after normalization at each sample size.
+The native interval procedures and fitted reference distributions are
+not asserted to be identical; their defaults and scaling conventions
+differ. The cross-library comparison does not establish confidence-interval
+coverage, correctness with tied inputs, or large-offset numerical stability.
 
 Run either reference manually with the installed candidate SciPy and the
 corresponding pinned external package (Rscript on PATH for the R backend).
@@ -158,3 +164,34 @@ workflow for an earlier commit is not cancelled by a push to a new
 commit. New runs may take longer and consume more runner time. Linux
 uses x86_64, macOS uses ARM64, and Windows uses x64; this is not coverage
 of every architecture or of all upstream SciPy configurations.
+
+
+## Extended public API
+
+The feature branch retains the original point estimate and interval
+defaults. Optional features include:
+
+```python
+res = stats.sobol_rank(x, model=lambda z: z[:, :2], return_result=True)
+point = res.first_order
+aggregate = res.aggregated_first_order
+diagnostics = res.subsample(n_resamples=199, rng=42, aggregate=True)
+stderr = diagnostics.standard_error
+bias_diagnostic = diagnostics.bias
+samples = diagnostics.subsampling_distribution
+ax = res.plot(ci=diagnostics.confidence_interval)
+```
+
+The model runs only once on the supplied design. No model evaluations
+are repeated during inference. The standard error scales the standard
+deviation of the raw subsample estimates by sqrt(b/n); the unscaled
+standard deviation and the mean subsample-minus-full estimate are
+available separately. The bias diagnostic is not an estimate of the
+full-sample bias without further assumptions. The optional
+`workers` and `batch` arguments preserve the random draws and support
+map-like callables or worker processes. Visualization uses Matplotlib
+only on demand; the compatible plotting dependency is installed in
+the focused compatibility test environments.
+
+The additional ASV benchmark measures the time and peak memory of
+subsampling diagnostics for scalar/vector outputs and aggregate mode.

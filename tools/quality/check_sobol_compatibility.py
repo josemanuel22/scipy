@@ -4,7 +4,6 @@ import argparse
 import os
 from pathlib import Path
 import subprocess
-import sys
 from tempfile import TemporaryDirectory
 import venv
 
@@ -31,7 +30,8 @@ def test_wheel(wheel_dir, numpy_requirement):
             # Install only binary distributions; a missing compatible NumPy
             # wheel is a failure, not an accidental extra source compilation.
             run([python, "-m", "pip", "install", "--only-binary=:all:",
-                 numpy_requirement, "pytest", "pytest-timeout", "threadpoolctl"], root)
+                 numpy_requirement, "pytest", "pytest-timeout", "threadpoolctl",
+                 "matplotlib"], root)
             run([python, "-m", "pip", "install", "--no-deps", str(wheels[0])], root)
             run([python, str(diagnostic)], root)
             # Use only the installed test files, not the unbuilt checkout.

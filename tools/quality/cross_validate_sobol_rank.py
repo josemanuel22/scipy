@@ -57,7 +57,10 @@ def openturns_indices(x, y):
         np.asarray(output_sample.computeVariance()), np.var(y, axis=0, ddof=1),
         rtol=RTOL, atol=ATOL,
     )
-    return np.array([list(algo.getFirstOrderIndices(j)) for j in range(y.shape[1])])
+    indices = np.array([list(algo.getFirstOrderIndices(j))
+                        for j in range(y.shape[1])])
+    aggregated = np.array(list(algo.getAggregatedFirstOrderIndices()))
+    return indices, aggregated
 
 
 def r_indices(x, y, directory):
@@ -74,6 +77,15 @@ def r_indices(x, y, directory):
         check=True,
     )
     return np.loadtxt(output_path, delimiter=",", ndmin=2)
+
+
+def reference_indices(backend, x, y, directory):
+    if backend == "openturns":
+        return openturns_indices(x, y)
+    raw = r_indices(x, y, directory)
+    # R has scalar-output estimates; reconstruct the aggregate independently
+    # using the variance weights of the same sample.
+    return raw, np.average(raw, axis=0, weights=np.var(y, axis=0, ddof=1))
 
 
 def compare(expected, raw, n, label):
@@ -113,6 +125,56 @@ def reference_versions(backend):
     }
 
 
+def compare_subsamples(backend, x, y, directory):
+    """Use matched draws, not each library's different default CI procedure."""
+    b, repetitions, seed = 17, 7, 741
+    result = stats.sobol_rank(x, y, return_result=True)
+    diagnostics = result.subsample(
+        subsample_size=b, n_resamples=repetitions, rng=seed, aggregate=True,
+    )
+    componentwise = result.subsample(
+        subsample_size=b, n_resamples=repetitions, rng=seed,
+    )
+    rng = np.random.default_rng(seed)
+    point, aggregate = [], []
+    for _ in range(repetitions):
+        idx = rng.choice(len(x), size=b, replace=False)
+        raw, raw_aggregate = reference_indices(backend, x[idx], y[idx], directory)
+        point.append(raw)
+        aggregate.append(raw_aggregate)
+    raw_point = np.stack(point, axis=-1)
+    raw_aggregate = np.stack(aggregate, axis=-1)
+    checks = {
+        "componentwise": compare(componentwise.subsampling_distribution,
+                                 raw_point, b, f"{backend} subdraws"),
+        "aggregated": compare(diagnostics.subsampling_distribution,
+                              raw_aggregate, b, f"{backend} aggregated subdraws"),
+    }
+    # The raw external estimates have different denominators. Correct each
+    # replicate at its own sample size before calculating the diagnostics.
+    corrected = raw_aggregate * b/(b-1)
+    _, raw_aggregate_full = reference_indices(backend, x, y, directory)
+    full = raw_aggregate_full * len(x)/(len(x)-1)
+    raw_std = np.std(corrected, axis=-1, ddof=1)
+    diagnostics_ref = {
+        "subsampling_standard_error": raw_std,
+        "standard_error": np.sqrt(b/len(x))*raw_std,
+        "bias": np.mean(corrected, axis=-1)-full,
+    }
+    for key, expected in diagnostics_ref.items():
+        np.testing.assert_allclose(getattr(diagnostics, key), expected,
+                                   rtol=RTOL, atol=ATOL, err_msg=key)
+    return {
+        "subsample_size": b,
+        "n_resamples": repetitions,
+        "checks": checks,
+        "max_diagnostic_errors": {
+            name: float(np.max(np.abs(getattr(diagnostics, name)-value)))
+            for name, value in diagnostics_ref.items()
+        },
+    }
+
+
 def run_validation(backend):
     report = {
         "backend": backend,
@@ -128,11 +190,9 @@ def run_validation(backend):
         for name, x, y in cases():
             n, d = x.shape
             y2 = y[:, None] if y.ndim == 1 else y
-            expected = np.atleast_2d(stats.sobol_rank(x, y))
-            if backend == "openturns":
-                raw = openturns_indices(x, y2)
-            else:
-                raw = r_indices(x, y2, Path(temp))
+            result = stats.sobol_rank(x, y, return_result=True)
+            expected = np.atleast_2d(result.first_order)
+            raw, aggregate = reference_indices(backend, x, y2, Path(temp))
             row = {
                 "case": name,
                 "n": n,
@@ -141,10 +201,18 @@ def run_validation(backend):
                 "normalization_factor": n / (n - 1),
                 "scipy": expected.tolist(),
                 "reference": compare(expected, raw, n, f"{name}: {backend}"),
+                "aggregated": compare(result.aggregated_first_order, aggregate,
+                                      n, f"{name}: aggregated {backend}"),
             }
+            if name == "multioutput":
+                row["matched_subsampling"] = compare_subsamples(
+                    backend, x, y2, Path(temp),
+                )
             report["cases"].append(row)
             error = row["reference"]["max_abs_error"]
-            print(f"{name}: {backend} max error={error:.3g}", flush=True)
+            aggregate_error = row["aggregated"]["max_abs_error"]
+            print(f"{name}: {backend} max error={error:.3g}, "
+                  f"aggregated max error={aggregate_error:.3g}", flush=True)
 
     return report
 

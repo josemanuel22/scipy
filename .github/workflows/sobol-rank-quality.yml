@@ -116,12 +116,15 @@ jobs:
           test_dir="$(python -c 'import pathlib, scipy; print(pathlib.Path(scipy.__file__).parent / "stats" / "tests")')"
           mkdir -p "$RUNNER_TEMP/sobol-tests"
           cp "$test_dir/test_sobol_rank.py" "$test_dir/test_sensitivity_analysis.py" "$RUNNER_TEMP/sobol-tests/"
-          python -m pytest -ra --import-mode=importlib \
-            -p scipy.conftest -p pytest_cov.plugin -p pytest_timeout \
+          # Cover the installed file by path rather than importing a module
+          # from the coverage plugin to locate it.
+          target="$(python -c 'import pathlib, scipy; print(pathlib.Path(scipy.__file__).parent / "stats" / "_sensitivity_analysis.py")')"
+          python -m coverage run --include="$target" -m pytest -ra \
+            --import-mode=importlib -p scipy.conftest -p pytest_timeout \
             "$RUNNER_TEMP/sobol-tests/test_sobol_rank.py" \
-            "$RUNNER_TEMP/sobol-tests/test_sensitivity_analysis.py" \
-            --cov=scipy.stats._sensitivity_analysis --cov-report=term-missing \
-            --cov-report=xml:coverage-sobol.xml --timeout=120
+            "$RUNNER_TEMP/sobol-tests/test_sensitivity_analysis.py" --timeout=120
+          python -m coverage report --show-missing
+          python -m coverage xml -o coverage-sobol.xml
       - name: Enforce targeted coverage and run public API doctests
         working-directory: ${{ runner.temp }}
         run: python "$GITHUB_WORKSPACE/tools/quality/check_sobol_rank.py"

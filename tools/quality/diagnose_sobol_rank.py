@@ -70,7 +70,9 @@ def inspect_environment():
         print(f"SciPy Git revision: {revision}")
         expected_revision = os.environ.get("GITHUB_SHA")
         if expected_revision and revision != expected_revision:
-            errors.append(f"Expected SciPy revision {expected_revision}, got {revision}")
+            errors.append(
+                f"Expected SciPy revision {expected_revision}, got {revision}"
+            )
         print(f"NumPy binary extension: {_multiarray_umath.__file__}")
         print(f"SciPy BLAS extension: {_fblas.__file__}")
         np.show_config()
@@ -90,8 +92,10 @@ def inspect_environment():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--diagnose-only", action="store_true",
-                        help="report failures without replacing an earlier job error")
+    parser.add_argument(
+        "--diagnose-only", action="store_true",
+        help="report failures without replacing an earlier job error",
+    )
     args = parser.parse_args()
     passed = inspect_environment()
     if not passed and not args.diagnose_only:
