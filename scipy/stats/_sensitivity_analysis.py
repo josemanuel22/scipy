@@ -1266,6 +1266,8 @@ def sobol_rank(x, y=None, *, model=None, return_result=False):
 
     Notes
     -----
+    .. versionadded:: 2.1.0
+
     The first-order Sobol' index of input :math:`X_i` for scalar output
     :math:`Y` with finite, nonzero variance is
 
@@ -1619,6 +1621,8 @@ def sobol_knn(x, y=None, *, model=None, groups=None, n_neighbors=1,
 
     Notes
     -----
+    .. versionadded:: 2.1.0
+
     For an output Y with finite, nonzero variance, the closed index
     of a set A of input columns is
 
