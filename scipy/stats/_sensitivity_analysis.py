@@ -13,6 +13,7 @@ from scipy.stats._qmc import _never_uses_global_rng, check_random_state
 from scipy.stats._resampling import BootstrapResult, bootstrap
 from scipy.stats._warnings_errors import ConstantInputWarning, DegenerateDataWarning
 from scipy.stats import qmc
+from scipy.spatial import cKDTree
 from scipy._lib._array_api import xp_capabilities
 from scipy._lib._util import MapWrapper, _transition_to_rng
 
@@ -23,7 +24,7 @@ if TYPE_CHECKING:
 
 
 __all__ = [
-    'sobol_indices', 'sobol_rank'
+    'sobol_indices', 'sobol_rank', 'sobol_knn'
 ]
 
 
@@ -1260,6 +1261,7 @@ def sobol_rank(x, y=None, *, model=None, return_result=False):
     --------
     sobol_indices : Estimate first-order and total-order Sobol' indices
         using a pick-freeze design.
+    sobol_knn : Estimate closed and total-order indices from paired data.
     chatterjeexi : Chatterjee's rank correlation coefficient.
 
     Notes
@@ -1400,6 +1402,22 @@ def sobol_rank(x, y=None, *, model=None, return_result=False):
     >>> bool(np.all(ci99.high - ci99.low >= ci90.high - ci90.low))
     True
     """
+    x, y, scalar_output = _sobol_sample_data(x, y, model)
+    if not isinstance(return_result, (bool, np.bool_)):
+        raise ValueError("`return_result` must be a boolean.")
+    y_original = y[:, 0] if scalar_output else y
+
+    indices, aggregated, constant = _sobol_rank_estimate(x, y)
+    if np.any(constant):
+        warnings.warn("An output is constant; its Sobol' indices are undefined.",
+                      ConstantInputWarning, stacklevel=2)
+    first_order = indices[0] if scalar_output else indices
+    if return_result:
+        return SobolRankResult(first_order, x.copy(), y_original.copy(), aggregated)
+    return first_order
+
+
+def _sobol_sample_data(x, y, model):
     x = np.asarray(x)
     if x.ndim not in (1, 2):
         raise ValueError("`x` must be one- or two-dimensional.")
@@ -1427,23 +1445,10 @@ def sobol_rank(x, y=None, *, model=None, return_result=False):
         raise ValueError("`y` must contain at least one column.")
     if y.dtype.kind not in "biuf" or not np.all(np.isfinite(y)):
         raise ValueError("`y` must contain only finite real-valued observations.")
-
-    if not isinstance(return_result, (bool, np.bool_)):
-        raise ValueError("`return_result` must be a boolean.")
-    y_original = y[:, 0] if scalar_output else y
-
-    indices, aggregated, constant = _sobol_rank_estimate(x, y)
-    if np.any(constant):
-        warnings.warn("An output is constant; its Sobol' indices are undefined.",
-                      ConstantInputWarning, stacklevel=2)
-    first_order = indices[0] if scalar_output else indices
-    if return_result:
-        return SobolRankResult(first_order, x.copy(), y_original.copy(), aggregated)
-    return first_order
+    return x, y, scalar_output
 
 
-def _sobol_rank_estimate(x, y, *, check_ties=True):
-    """Compute componentwise and aggregate estimates on validated 2D arrays."""
+def _sobol_centered_outputs(y):
     # Removing a common origin before scaling preserves differences
     # between nearly equal, large outputs. If the subtraction overflows
     # for a column, scale that column first.
@@ -1469,6 +1474,31 @@ def _sobol_rank_estimate(x, y, *, check_ties=True):
     centered /= np.where(constant, 1, scale)
     centered -= np.mean(centered, axis=0)
     denominator = np.sum(centered**2, axis=0)
+    return centered, denominator, scale, overflow_factor
+
+
+def _sobol_aggregate(indices, denominator, scale, overflow_factor):
+    # Recover the relative unscaled variances without forming potentially
+    # overflowing squares. Constants have zero weight, not NaN weight.
+    valid = denominator > 0
+    if indices.shape[0] == 1:
+        aggregated = indices[0].copy()
+    elif np.any(valid):
+        log_weight = (2*np.log(scale[valid]) + 2*np.log(overflow_factor[valid])
+                      + np.log(denominator[valid]))
+        with np.errstate(under="ignore"):
+            weights = np.exp(log_weight - np.max(log_weight))
+            weights /= np.sum(weights)
+        aggregated = weights @ indices[valid]
+    else:
+        aggregated = np.full(indices.shape[1], np.nan, dtype=indices.dtype)
+    return aggregated
+
+
+def _sobol_rank_estimate(x, y, *, check_ties=True):
+    """Compute componentwise and aggregate estimates on validated 2D arrays."""
+    centered, denominator, scale, overflow_factor = _sobol_centered_outputs(y)
+    constant = scale == 0
     # Work on one input at a time; the outputs are sorted according to
     # the input ranks, not according to their own values.
     indices = np.empty((y.shape[1], x.shape[1]), dtype=centered.dtype)
@@ -1486,20 +1516,7 @@ def _sobol_rank_estimate(x, y, *, check_ties=True):
                                   out=np.full_like(numerator, np.nan),
                                   where=denominator != 0)
 
-    # Recover the relative unscaled variances without forming potentially
-    # overflowing squares. Constants have zero weight, not NaN weight.
-    valid = denominator > 0
-    if y.shape[1] == 1:
-        aggregated = indices[0].copy()
-    elif np.any(valid):
-        log_weight = (2*np.log(scale[valid]) + 2*np.log(overflow_factor[valid])
-                      + np.log(denominator[valid]))
-        with np.errstate(under="ignore"):
-            weights = np.exp(log_weight - np.max(log_weight))
-            weights /= np.sum(weights)
-        aggregated = weights @ indices[valid]
-    else:
-        aggregated = np.full(x.shape[1], np.nan, dtype=centered.dtype)
+    aggregated = _sobol_aggregate(indices, denominator, scale, overflow_factor)
     return indices, aggregated, constant
 
 
@@ -1510,3 +1527,290 @@ def _sobol_rank_subsample(subset, *, aggregate):
     indices, aggregated, _ = _sobol_rank_estimate(x, y, check_ties=False)
     return aggregated if aggregate else indices.ravel()
 
+
+@dataclass
+class SobolKNNResult:
+    """Closed and total-order Sobol' indices for groups of inputs.
+
+    Attributes
+    ----------
+    groups : tuple of tuple of int
+        Sorted input column indices in each group, in the requested group order.
+    closed : ndarray
+        Componentwise closed (group) indices.
+    total_order : ndarray or None
+        Componentwise total-order indices, or None if not requested.
+    aggregated_closed : ndarray
+        Closed indices weighted by the output component variances.
+    aggregated_total_order : ndarray or None
+        Total-order indices weighted by the output component variances,
+        or None if not requested.
+    """
+
+    groups: tuple[tuple[int, ...], ...]
+    closed: np.ndarray
+    total_order: np.ndarray | None
+    aggregated_closed: np.ndarray
+    aggregated_total_order: np.ndarray | None
+
+
+@xp_capabilities(np_only=True, reason="Uses a CPU spatial tree.")
+def sobol_knn(x, y=None, *, model=None, groups=None, n_neighbors=1,
+              total_order=True, workers=1):
+    r"""Estimate closed and total-order Sobol' indices from paired data.
+
+    Use a nearest-neighbor estimator of the residual variance [1]_ to
+    estimate sensitivity indices for arbitrary groups of input variables.
+    Only one sample of inputs and model outputs is needed.
+
+    Parameters
+    ----------
+    x : array_like, shape (n, d) or (n,)
+        Real, finite input observations, with independent rows and
+        at least two observations. Input variables must be independent
+        for the usual interpretation of total-order Sobol' indices.
+        Neighbors are selected by Euclidean distance within each group;
+        rescale input columns before calling if their units differ.
+    y : array_like, shape (n,) or (n, s), optional
+        Real, finite responses paired with the rows of `x`. Indices
+        are computed for each output component. Supply either `y`
+        or `model`, not both.
+    model : callable or object with a predict method, optional
+        Vectorized model with the same interface as in `sobol_rank`.
+        It is evaluated exactly once, on `x`.
+    groups : sequence of sequences of int, optional
+        Groups of zero-based input column indices, e.g.
+        [(0,), (1, 2)]. Columns may appear in multiple groups, but
+        not twice within one group. An empty group is allowed; its
+        closed index is zero. By default, use all singleton groups.
+    n_neighbors : int, default: 1
+        Number of other observations used for each point, between
+        one and n - 1 inclusive. Larger values average more pairs
+        but can increase smoothing bias.
+    total_order : bool, default: True
+        Also estimate the total-order index for each group by using its
+        complement. Set to False to compute only closed indices, e.g.
+        for dependent inputs.
+    workers : int, default: 1
+        Number of threads used for the spatial queries. Use -1 for all
+        available processors.
+
+    Returns
+    -------
+    res : SobolKNNResult
+        The `closed` and `total_order` fields have shape (g,) for a
+        one-dimensional response or (s, g) for a two-dimensional
+        response, where g is the number of groups. A constant output
+        component has undefined indices (NaN). The aggregated fields
+        have shape (g,) and weight the componentwise estimates by
+        their variances, excluding constant components.
+        Both total-order fields are None if `total_order` is False.
+
+    Warns
+    -----
+    ConstantInputWarning
+        At least one output component is constant.
+
+    See Also
+    --------
+    sobol_rank : Cyclic rank estimator of first-order indices.
+    sobol_indices : Pick-freeze first-order and total-order estimators.
+    scipy.spatial.cKDTree : Nearest-neighbor search.
+
+    Notes
+    -----
+    For an output Y with finite, nonzero variance, the closed index
+    of a set A of input columns is
+
+    .. math::
+
+        S_A = \frac{\operatorname{Var}(\mathbb{E}[Y\mid X_A])}
+                     {\operatorname{Var}(Y)}
+            = 1 - \frac{\mathbb{E}[\operatorname{Var}(Y\mid X_A)]}
+                         {\operatorname{Var}(Y)}.
+
+    For a deterministic model with independent inputs, the total-order
+    index includes all ANOVA contributions involving at least one
+    variable in A and equals :math:`1-S_{A^c}`, where :math:`A^c`
+    is the complement of A. For dependent inputs, this complement
+    identity still defines a conditional-variance ratio, but it does
+    not have the same ANOVA interpretation. Input independence and
+    determinism are not checked.
+
+    Let :math:`N_k(i; A)` be the k nearest *other* rows to row i
+    in the columns A. With :math:`\bar y` the sample mean, the
+    estimate for a nonempty A is
+
+    .. math::
+
+        \widehat S_A = 1 -
+        \frac{\sum_{i=1}^n\sum_{j\in N_k(i;A)}(y_i-y_j)^2}
+             {2k\sum_{i=1}^n(y_i-\bar y)^2}.
+
+    This is the residual-variance estimator of [1]_ for k=1,
+    normalized by the empirical variance, and averages the squared
+    differences over k neighbors for larger k. It relates to the
+    paired-sample sensitivity framework of [2]_ and [3]_.
+    Unlike the cyclic estimator in `sobol_rank`, the nearest-neighbor
+    graph can be directed, with unequal in-degrees. The estimate
+    is not necessarily identical even for singleton groups.
+
+    Exact Euclidean queries use a spatial tree [4]_. Self-neighbors
+    are excluded even when input rows coincide. Ties in distance can
+    be resolved in the tree's internal order; results with ties can
+    depend on the ordering of rows. The coordinates are represented
+    in double precision for the search. No clipping or normalization
+    of the estimates is applied; sampling error can produce negative
+    closed indices or total-order indices above one.
+
+    Nearest-neighbor smoothing bias can be substantial for large
+    groups or small samples. The dimension of the conditioning set
+    also affects tree search cost. These point estimators do not
+    currently provide confidence intervals: inference for the rank
+    estimator is not automatically valid for the nearest-neighbor
+    estimator.
+
+    References
+    ----------
+    .. [1] L. Devroye, L. Györfi, G. Lugosi and H. Walk, "A nearest
+           neighbor estimate of the residual variance", Electronic
+           Journal of Statistics 12(1), 1752-1778, 2018.
+           :doi:`10.1214/18-EJS1438`
+    .. [2] F. Gamboa, P. Gremaud, T. Klein and A. Lagnoux, "Global
+           sensitivity analysis: A novel generation of mighty estimators
+           based on rank statistics", Bernoulli 28(4), 2345-2374, 2022.
+           :doi:`10.3150/21-BEJ1421`
+    .. [3] B. Broto, F. Bachoc and M. Depecker, "Variance Reduction for
+           Estimation of Shapley Effects and Adaptation to Unknown Input
+           Distribution", SIAM/ASA Journal on Uncertainty Quantification
+           8(2), 693-716, 2020. :doi:`10.1137/18M1234631`
+    .. [4] S. Maneewongvatana and D. M. Mount, "Analysis of approximate
+           nearest neighbor searching with clustered point sets", 1999.
+           https://arxiv.org/abs/cs/9901013
+
+    Examples
+    --------
+    Suppose the independent inputs are standard normal and the model
+    is :math:`Y=X_1 X_2+X_3`. The first two inputs have zero first-order
+    indices but a closed joint index of one half. Each input has a
+    total-order index of one half.
+
+    >>> import numpy as np
+    >>> from scipy.stats import sobol_knn
+    >>> rng = np.random.default_rng(42)
+    >>> x = rng.normal(size=(20_000, 3))
+    >>> y = x[:, 0]*x[:, 1] + x[:, 2]
+    >>> res = sobol_knn(x, y, groups=[(0,), (1,), (2,), (0, 1)],
+    ...                 n_neighbors=3)
+    >>> np.allclose(res.closed, [0, 0, 0.5, 0.5], atol=0.07)
+    True
+    >>> np.allclose(res.total_order, [0.5, 0.5, 0.5, 0.5], atol=0.07)
+    True
+    """
+    x, y, scalar_output = _sobol_sample_data(x, y, model)
+    n, d = x.shape
+    groups = _sobol_knn_groups(groups, d)
+    if not isinstance(total_order, (bool, np.bool_)):
+        raise ValueError("`total_order` must be a boolean.")
+    try:
+        n_neighbors = operator.index(n_neighbors)
+    except TypeError as exc:
+        raise ValueError("`n_neighbors` must be an integer.") from exc
+    if not 1 <= n_neighbors < n:
+        raise ValueError("`n_neighbors` must be between 1 and n - 1.")
+    try:
+        workers = operator.index(workers)
+    except TypeError as exc:
+        raise ValueError("`workers` must be -1 or a positive integer.") from exc
+    if workers != -1 and workers < 1:
+        raise ValueError("`workers` must be -1 or a positive integer.")
+
+    centered, denominator, scale, overflow_factor = _sobol_centered_outputs(y)
+    constant = denominator == 0
+    if np.any(constant):
+        warnings.warn("An output is constant; its Sobol' indices are undefined.",
+                      ConstantInputWarning, stacklevel=2)
+
+    # Reuse estimates for repeated groups and complements.
+    cache = {(): np.where(constant, np.nan, 0).astype(centered.dtype)}
+
+    def closed(group):
+        if group not in cache:
+            cache[group] = _sobol_knn_closed(
+                x[:, group], centered, denominator, n_neighbors, workers,
+            )
+        return cache[group]
+
+    values = np.column_stack([closed(group) for group in groups])
+    totals = None
+    if total_order:
+        complements = [tuple(i for i in range(d) if i not in group)
+                       for group in groups]
+        totals = 1 - np.column_stack([closed(group) for group in complements])
+    aggregated = _sobol_aggregate(values, denominator, scale, overflow_factor)
+    aggregated_total = None
+    if total_order:
+        aggregated_total = _sobol_aggregate(
+            totals, denominator, scale, overflow_factor,
+        )
+    if scalar_output:
+        values = values[0]
+        if total_order:
+            totals = totals[0]
+    return SobolKNNResult(groups, values, totals, aggregated, aggregated_total)
+
+
+def _sobol_knn_groups(groups, d):
+    if groups is None:
+        return tuple((i,) for i in range(d))
+    try:
+        groups = tuple(tuple(operator.index(i) for i in group)
+                       for group in groups)
+    except TypeError as exc:
+        raise ValueError("`groups` must be a sequence of sequences "
+                         "of integers.") from exc
+    if not groups:
+        raise ValueError("`groups` must contain at least one group.")
+    for group in groups:
+        if len(set(group)) != len(group):
+            raise ValueError("A group must not contain duplicate columns.")
+        if any(i < 0 or i >= d for i in group):
+            raise ValueError("A group contains an out-of-range column index.")
+    return tuple(tuple(sorted(group)) for group in groups)
+
+
+def _sobol_knn_closed(x, centered, denominator, k, workers):
+    # Translate and uniformly rescale the conditioning coordinates before
+    # the spatial query, preserving the Euclidean metric while avoiding
+    # overflow in squared distances. Relative column scales are restored
+    # in log space, so nearly equal large integer inputs retain precision.
+    coordinates, _, scale, overflow = _sobol_centered_outputs(x)
+    active = scale > 0
+    if np.any(active):
+        log_scale = np.log(scale[active]) + np.log(overflow[active])
+        with np.errstate(under="ignore"):
+            ratio = np.exp(log_scale - np.max(log_scale))
+        coordinates[:, active] *= ratio
+    coordinates = coordinates.astype(np.float64, copy=False)
+    tree = cKDTree(coordinates)
+    n, s = centered.shape
+    numerator = np.zeros(s, dtype=centered.dtype)
+    # Query in batches to bound the number of temporary neighbor/output
+    # entries. Exclude self by row ID, not by zero distance: duplicate
+    # coordinates are valid, and self need not appear first (or at all).
+    batch = max(1, min(8192, 2**18 // ((k + 1)*s)))
+    for start in range(0, n, batch):
+        stop = min(start + batch, n)
+        ids = np.arange(start, stop)
+        _, neighbors = tree.query(coordinates[start:stop], k=k+1,
+                                  workers=workers)
+        self_hit = neighbors == ids[:, None]
+        keep = ~self_hit
+        keep[:, -1] &= np.any(self_hit, axis=1)
+        neighbors = neighbors[keep].reshape(stop-start, k)
+        differences = centered[start:stop, None, :] - centered[neighbors]
+        numerator += np.sum(differences**2, axis=(0, 1))
+    ratio = np.divide(numerator/(2*k), denominator,
+                      out=np.full_like(numerator, np.nan),
+                      where=denominator != 0)
+    return 1 - ratio

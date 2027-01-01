@@ -548,6 +548,7 @@ Sensitivity Analysis
 
    sobol_indices
    sobol_rank
+   sobol_knn
 
 Plot-tests
 ----------

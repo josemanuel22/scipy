@@ -539,3 +539,164 @@ def test_sobol_rank_predict_output_validation():
     for model in (InvalidShape(), NonfinitePrediction()):
         with pytest.raises(ValueError):
             stats.sobol_rank(x, model=model)
+
+
+def _knn_reference(x, y, group, k):
+    """Literal all-pairs calculation, independent of the tree and batching."""
+    if not group:
+        return np.zeros(y.shape[1])
+    z = x[:, group]
+    distances = np.sum((z[:, None, :] - z[None, :, :])**2, axis=-1)
+    np.fill_diagonal(distances, np.inf)
+    neighbors = np.argsort(distances, axis=1)[:, :k]
+    numerator = np.sum((y[:, None, :] - y[neighbors])**2, axis=(0, 1))
+    return 1 - numerator/(2*k*np.sum((y - y.mean(axis=0))**2, axis=0))
+
+
+def test_sobol_knn_against_brute_force():
+    rng = np.random.default_rng(42)
+    x = rng.normal(size=(51, 4))
+    y = rng.normal(size=(51, 3)) + x[:, :3]
+    groups = [(0,), (2, 1), (), (0, 1, 2, 3), (0,), (3,)]
+    for k in (1, 4, len(x)-1):
+        res = stats.sobol_knn(x, y, groups=groups, n_neighbors=k)
+        assert_equal(res.groups, ((0,), (1, 2), (), (0, 1, 2, 3), (0,), (3,)))
+        ref = np.column_stack([_knn_reference(x, y, g, k) for g in groups])
+        comp = [tuple(i for i in range(4) if i not in g) for g in groups]
+        total = 1 - np.column_stack([_knn_reference(x, y, g, k) for g in comp])
+        assert_allclose(res.closed, ref, rtol=0, atol=1e-14)
+        assert_allclose(res.total_order, total, rtol=0, atol=1e-14)
+        assert_allclose(res.aggregated_closed,
+                        np.average(ref, weights=y.var(axis=0), axis=0),
+                        atol=1e-14)
+        assert_allclose(res.aggregated_total_order,
+                        np.average(total, weights=y.var(axis=0), axis=0),
+                        atol=1e-14)
+
+
+def test_sobol_knn_interaction_known_answer():
+    rng = np.random.default_rng(42)
+    x = rng.normal(size=(20_000, 3))
+    y = x[:, 0]*x[:, 1] + x[:, 2]
+    res = stats.sobol_knn(x, y, groups=[(0,), (1,), (2,), (0, 1)],
+                         n_neighbors=3)
+    assert_allclose(res.closed, [0, 0, .5, .5], atol=.06)
+    assert_allclose(res.total_order, [.5, .5, .5, .5], atol=.06)
+
+
+def test_sobol_knn_ishigami():
+    rng = np.random.default_rng(412)
+    x = rng.uniform(-np.pi, np.pi, (30_000, 3))
+    y = np.sin(x[:, 0])*(1+0.1*x[:, 2]**4) + 7*np.sin(x[:, 1])**2
+    res = stats.sobol_knn(x, y, n_neighbors=3)
+    assert_allclose(res.closed, [.3139, .4424, 0], atol=.045)
+    assert_allclose(res.total_order, [.5576, .4424, .2437], atol=.055)
+
+
+def test_sobol_knn_model_and_workers():
+    rng = np.random.default_rng(31)
+    x = rng.random((300, 3))
+    y = x[:, 0] + x[:, 1]
+    expected = stats.sobol_knn(x, y, n_neighbors=4)
+
+    class Predictor:
+        calls = 0
+
+        def predict(self, design):
+            self.calls += 1
+            return design[:, 0] + design[:, 1]
+
+    model = Predictor()
+    actual = stats.sobol_knn(x, model=model, n_neighbors=4, workers=2)
+    assert_equal(model.calls, 1)
+    assert_array_equal(actual.closed, expected.closed)
+    assert_array_equal(actual.total_order, expected.total_order)
+    actual = stats.sobol_knn(x, model=model.predict, total_order=False,
+                             n_neighbors=4)
+    assert_array_equal(actual.closed, expected.closed)
+    assert_equal(actual.total_order, None)
+    assert_equal(actual.aggregated_total_order, None)
+    assert_equal(model.calls, 2)
+
+
+def test_sobol_knn_duplicate_rows_exclude_self():
+    # If k = n - 1 all other rows must occur exactly once, even with ties.
+    x = np.zeros((7, 2))
+    y = np.arange(7.)
+    res = stats.sobol_knn(x, y, n_neighbors=6)
+    assert_allclose(res.closed, [-1/6, -1/6], atol=1e-14)
+    assert_allclose(res.total_order, [7/6, 7/6], atol=1e-14)
+    # Identical design points with distinct outputs cannot be self-pairs.
+    x = np.repeat([0., 1., 2.], 2)
+    y = np.arange(6.)
+    res = stats.sobol_knn(x, y)
+    assert_allclose(res.closed, [1 - 6/(2*np.sum((y-y.mean())**2))])
+    assert_array_equal(res.total_order, [1.])
+
+
+def test_sobol_knn_constant_outputs_and_shapes():
+    rng = np.random.default_rng(701)
+    x = rng.normal(size=(100, 2))
+    y = x[:, 0]
+    scalar = stats.sobol_knn(x, y)
+    one = stats.sobol_knn(x, y[:, None])
+    assert_equal(one.closed.shape, (1, 2))
+    assert_array_equal(one.closed[0], scalar.closed)
+    with pytest.warns(ConstantInputWarning):
+        res = stats.sobol_knn(x, np.column_stack((y, np.ones(100))))
+    assert_array_equal(res.closed[0], scalar.closed)
+    assert_array_equal(res.closed[1], [np.nan, np.nan])
+    assert_array_equal(res.total_order[1], [np.nan, np.nan])
+    assert_allclose(res.aggregated_closed, scalar.closed, atol=1e-14)
+    assert_allclose(res.aggregated_total_order, scalar.total_order, atol=1e-14)
+    with pytest.warns(ConstantInputWarning):
+        res = stats.sobol_knn(x, np.ones((100, 2)), groups=[()])
+    assert_array_equal(res.aggregated_closed, [np.nan])
+    assert_array_equal(res.aggregated_total_order, [np.nan])
+
+
+def test_sobol_knn_permutations_and_affine_invariance():
+    rng = np.random.default_rng(174)
+    x = rng.normal(size=(123, 3))
+    y = rng.integers(-20, 20, size=123)
+    p = rng.permutation(len(x))
+    groups = [(0, 2), (1,), (2, 1)]
+    ref = stats.sobol_knn(x, y, groups=groups, n_neighbors=3)
+    result = stats.sobol_knn(x[p]*7 + 4, y[p]*2 + 10**15,
+                            groups=groups, n_neighbors=3)
+    assert_allclose(result.closed, ref.closed, atol=1e-14)
+    assert_allclose(result.total_order, ref.total_order, atol=1e-14)
+    # Large integer offsets are subtracted before conversion to double.
+    x_int = rng.choice(10_000, 123, replace=False).astype(np.int64)
+    ref = stats.sobol_knn(x_int, y)
+    result = stats.sobol_knn(x_int + 2**62, y)
+    assert_allclose(result.closed, ref.closed, atol=1e-14)
+    # A finite global scale avoids overflow in the squared distances.
+    ref = stats.sobol_knn(x, y, groups=groups)
+    result = stats.sobol_knn(x*1e300, y.astype(float)*1e300, groups=groups)
+    assert_allclose(result.closed, ref.closed, atol=1e-14)
+    assert_allclose(result.total_order, ref.total_order, atol=1e-14)
+
+
+def test_sobol_knn_input_validation():
+    x = np.arange(24.).reshape(8, 3)
+    y = x[:, 0]
+    for kwargs in ({"groups": []}, {"groups": [(0, 0)]},
+                   {"groups": [(3,)]}, {"groups": [(-1,)]},
+                   {"groups": [(1.2,)]}, {"groups": [1]},
+                   {"n_neighbors": 0}, {"n_neighbors": len(x)},
+                   {"n_neighbors": 1.5}, {"workers": 0},
+                   {"workers": -2}, {"workers": 1.5},
+                   {"total_order": "yes"}):
+        with pytest.raises(ValueError):
+            stats.sobol_knn(x, y, **kwargs)
+    with pytest.raises(ValueError):
+        stats.sobol_knn(x, y[:-1])
+    with pytest.raises(ValueError):
+        stats.sobol_knn(x, model=42)
+    with pytest.raises(ValueError):
+        stats.sobol_knn(x, y, model=lambda z: z[:, 0])
+    with pytest.raises(ValueError):
+        stats.sobol_knn(x, np.full(len(x), np.inf))
+    with pytest.raises(ValueError):
+        stats.sobol_knn(x[:, :0], y)
