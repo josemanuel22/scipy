@@ -1229,11 +1229,13 @@ def sobol_rank(x, y=None, *, model=None, return_result=False):
         Real, finite model outputs paired with the rows of `x`. If there are
         multiple output variables, indices are computed separately for
         each of the `s` columns. Supply either `y` or `model`, not both.
-    model : callable, optional
+    model : callable or object with a predict method, optional
         A vectorized callable accepting an array of shape (n, d) and
-        returning outputs of shape (n,) or (n, s). It is evaluated once
-        on the supplied design; no additional samples are generated.
-        The model must not modify its inputs.
+        returning outputs of shape (n,) or (n, s), or an object whose
+        callable `predict` method has the same signature. If the object
+        is itself callable, it is called directly. The model is evaluated
+        once on the supplied design; no additional samples are generated.
+        It must not modify its inputs.
     return_result : bool, default: False
         If True, return a result object retaining copies of the input data,
         with a method for computing subsampling confidence intervals.
@@ -1381,6 +1383,16 @@ def sobol_rank(x, y=None, *, model=None, return_result=False):
     >>> diagnostics.standard_error.shape
     (3,)
 
+    A fitted estimator object with a vectorized predict method can also
+    be passed directly as the model. For example, an estimator exposing
+    the following interface requires no adapter or additional dependency.
+
+    >>> class Predictor:
+    ...     def predict(self, design):
+    ...         return design[:, 0] + 2*design[:, 1]
+    >>> np.allclose(sobol_rank(x, model=Predictor()), [0.2, 0.8, 0], atol=0.03)
+    True
+
     Reuse the same draws to calculate other confidence levels.
 
     >>> ci90 = diagnostics.interval(0.90)
@@ -1399,9 +1411,11 @@ def sobol_rank(x, y=None, *, model=None, return_result=False):
     if (y is None) == (model is None):
         raise ValueError("Supply exactly one of `y` and `model`.")
     if model is not None:
-        if not callable(model):
-            raise ValueError("`model` must be callable.")
-        y = model(x)
+        evaluate = model if callable(model) else getattr(model, "predict", None)
+        if not callable(evaluate):
+            raise ValueError("`model` must be callable or have a callable "
+                             "`predict` method.")
+        y = evaluate(x)
     y = np.asarray(y)
     if y.ndim not in (1, 2):
         raise ValueError("`y` must be one- or two-dimensional.")

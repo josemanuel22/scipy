@@ -217,3 +217,20 @@ intervals to fresh runs driven by exactly the same random seed, verify
 non-mutation and absence of rank-estimator calls, and check degenerate
 replicate distributions. ASV compares the cost of obtaining three levels
 with reuse versus recalculation.
+
+
+### Models exposing predict
+
+The `model` argument also accepts an object that exposes a callable
+`predict(X)` method, such as a fitted scikit-learn regressor. No
+scikit-learn dependency is introduced. A callable object retains the
+existing direct-call semantics, even if it also has `predict`.
+
+```python
+res = stats.sobol_rank(x, model=regressor, return_result=True)
+# Equivalent to model=regressor.predict for a non-callable regressor.
+```
+
+Tests use protocol-compatible dummy objects, check shape and finite-value
+validation, and verify that the model is evaluated exactly once, including
+when subsequently requesting uncertainty estimates.

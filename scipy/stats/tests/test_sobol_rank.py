@@ -478,3 +478,64 @@ def test_reuse_subsampling_interval_degenerate_and_validation():
                    {"confidence_level": np.nan}, {"method": "unknown"}):
         with pytest.raises(ValueError):
             inf.interval(**kwargs)
+
+
+def test_sobol_rank_predict_object():
+    rng = np.random.default_rng(42)
+    x = rng.random((80, 3))
+
+    class Predictor:
+        def __init__(self):
+            self.calls = 0
+
+        def predict(self, design):
+            self.calls += 1
+            return np.column_stack((design[:, 0], 2*design[:, 1]))
+
+    model = Predictor()
+    res = stats.sobol_rank(x, model=model, return_result=True)
+    y = np.column_stack((x[:, 0], 2*x[:, 1]))
+    reference = stats.sobol_rank(x, y, return_result=True)
+    assert_array_equal(res.first_order, reference.first_order)
+    assert_array_equal(res.aggregated_first_order, reference.aggregated_first_order)
+    inf = res.subsample(n_resamples=11, rng=3)
+    inf.interval(0.99)
+    assert_equal(model.calls, 1)
+    assert_allclose(stats.sobol_rank(x, model=model.predict), reference.first_order)
+    assert_equal(model.calls, 2)
+
+
+def test_sobol_rank_callable_precedes_predict():
+    x = np.arange(60.).reshape(20, 3)
+
+    class CallableModel:
+        def __call__(self, design):
+            return design[:, 0]**2
+
+        def predict(self, design):
+            raise AssertionError("A callable model must be called directly.")
+
+    assert_array_equal(stats.sobol_rank(x, model=CallableModel()),
+                       stats.sobol_rank(x, x[:, 0]**2))
+
+    class InvalidPredictor:
+        predict = 42
+
+    with pytest.raises(ValueError):
+        stats.sobol_rank(x, model=InvalidPredictor())
+
+
+def test_sobol_rank_predict_output_validation():
+    x = np.arange(60.).reshape(20, 3)
+
+    class InvalidShape:
+        def predict(self, design):
+            return design[:-1, 0]
+
+    class NonfinitePrediction:
+        def predict(self, design):
+            return np.full(len(design), np.nan)
+
+    for model in (InvalidShape(), NonfinitePrediction()):
+        with pytest.raises(ValueError):
+            stats.sobol_rank(x, model=model)
