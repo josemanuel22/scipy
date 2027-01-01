@@ -9,6 +9,8 @@ with safe_import():
     from scipy.special import comb
 with safe_import():
     from scipy.special import loggamma
+with safe_import():
+    from scipy.special import eval_dual_bernstein
 
 
 class Airy(Benchmark):
@@ -65,3 +67,15 @@ class Expn(Benchmark):
 
     def time_expn_large_n(self):
         expn(self.n, self.x)
+
+
+class DualBernstein(Benchmark):
+    params = [[8, 16, 32, 64, 128, 256, 512], ['edge', 'center'], [1, 1024]]
+    param_names = ['degree', 'index', 'size']
+
+    def setup(self, degree, index, size):
+        self.k = 0 if index == 'edge' else degree // 2
+        self.x = 0.375 if size == 1 else np.linspace(0, 1, size)
+
+    def time_eval(self, degree, index, size):
+        eval_dual_bernstein(degree, self.k, self.x)

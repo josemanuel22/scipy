@@ -120,3 +120,12 @@ def test_invalid_parameters():
             sc.eval_dual_bernstein(n, k, 0.5)
     with assert_raises(TypeError):
         sc.eval_dual_bernstein(2, 1, ['abc'])
+
+
+def test_large_central_coefficient():
+    # The leading Legendre coefficient exceeds float64 range. Reference
+    # obtained by summing the even terms at zero as exact fractions,
+    # using P_{2j}(0) = (-1)**j * binom(2*j, j) / 4**j.
+    expected = 1.431260860184191e307
+    assert_allclose(sc.eval_dual_bernstein(1020, 510, 0.5), expected,
+                    rtol=2e-13)

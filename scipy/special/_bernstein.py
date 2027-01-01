@@ -26,18 +26,22 @@ def _dual_bernstein_legendre_coefficients(n, k):
     # makes each coefficient an integer, by the degree elevation
     # formula. Use the resulting exact three-term recurrence.
     denominator = math.comb(n, k)
+    # By degree elevation, |a_mk| <= binom(n, k) (sum of squares
+    # bounded by the square of the sum). Leave headroom for Clenshaw.
+    shift = max(0, denominator.bit_length() + (2*n + 1).bit_length() - 980)
+    scaled_denominator = denominator << shift
     previous = 0
     current = denominator
     coefficients = np.empty(n + 1)
     for m in range(n + 1):
-        coefficients[m] = ((2*m + 1) * current) / denominator
+        coefficients[m] = ((2*m + 1) * current) / scaled_denominator
         if m < n:
             numerator = ((2*m + 1) * (2*k - n) * current
                          - m * (n + m + 1) * previous)
             previous, current = (
                 current, numerator // ((m + 1) * (n - m))
             )
-    return coefficients
+    return coefficients, shift
 
 
 @xp_capabilities(np_only=True, reason="Uses numpy.polynomial.legendre.legval.")
@@ -102,6 +106,13 @@ def eval_dual_bernstein(n, k, x):
     overflow. The coefficients are converted to double precision after
     the exact integer recurrence.
 
+    Even accurate pointwise values can lead to severe cancellation
+    when summed or integrated, especially for central indices at high
+    degrees. The recurrence uses a power-of-two scale to reduce
+    intermediate overflow, but this does not prevent loss of accuracy.
+
+    .. versionadded:: 2.1.0
+
     References
     ----------
     .. [1] B. Jüttler, "The dual basis functions for the Bernstein
@@ -130,5 +141,10 @@ def eval_dual_bernstein(n, k, x):
     if x.dtype.kind not in "biufc":
         raise TypeError("`x` must contain real or complex numbers.")
     x = x.astype(np.result_type(x.dtype, np.float64), copy=False)
-    coefficients = _dual_bernstein_legendre_coefficients(n, k)
-    return legval(2*x - 1, coefficients)
+    coefficients, shift = _dual_bernstein_legendre_coefficients(n, k)
+    result = legval(2*x - 1, coefficients)
+    while shift:
+        step = min(shift, 1023)
+        result *= 2.0**step
+        shift -= step
+    return result
