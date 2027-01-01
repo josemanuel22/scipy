@@ -1,6 +1,7 @@
 import inspect
 import operator
 from dataclasses import dataclass, field
+from functools import partial
 from typing import TYPE_CHECKING, Any
 from collections.abc import Callable
 import warnings
@@ -13,7 +14,7 @@ from scipy.stats._resampling import BootstrapResult, bootstrap
 from scipy.stats._warnings_errors import ConstantInputWarning, DegenerateDataWarning
 from scipy.stats import qmc
 from scipy._lib._array_api import xp_capabilities
-from scipy._lib._util import _transition_to_rng
+from scipy._lib._util import MapWrapper, _transition_to_rng
 
 
 if TYPE_CHECKING:
@@ -735,16 +736,58 @@ def sobol_indices(
 
 
 @dataclass
+class SobolRankSubsampleResult:
+    """Subsampling diagnostics for first-order Sobol' estimates.
+
+    Attributes
+    ----------
+    confidence_interval : ConfidenceInterval
+        Pointwise interval for the full-sample estimator.
+    subsampling_distribution : ndarray
+        Unscaled subsample estimates; the last axis indexes replicates.
+    standard_error : ndarray
+        Estimated full-sample standard error, obtained by multiplying
+        the sample standard deviation of the replicates by sqrt(b / n).
+    subsampling_standard_error : ndarray
+        Unscaled standard deviation of the subsample replicates (ddof=1).
+    bias : ndarray
+        Mean subsample estimate minus the full-sample estimate. This
+        measures their discrepancy, not necessarily the bias of the
+        full-sample estimator. No bias correction is applied.
+    subsample_size : int
+        Number of observations in each subsample.
+    """
+
+    confidence_interval: ConfidenceInterval
+    subsampling_distribution: np.ndarray
+    standard_error: np.ndarray
+    subsampling_standard_error: np.ndarray
+    bias: np.ndarray
+    subsample_size: int
+
+
+@dataclass
 class SobolRankResult:
-    """Rank-based first-order Sobol' estimates and their inference."""
+    """Rank-based first-order Sobol' estimates and their inference.
+
+    Attributes
+    ----------
+    first_order : ndarray
+        Componentwise indices.
+    aggregated_first_order : ndarray
+        Indices aggregated across outputs, weighted by their variances.
+        Constant output components contribute zero weight.
+    """
 
     first_order: np.ndarray
     _x: np.ndarray = field(repr=False)
     _y: np.ndarray = field(repr=False)
+    aggregated_first_order: np.ndarray
 
     def confidence_interval(self, confidence_level=0.95, *,
                             method="symmetric", n_resamples=999,
-                            subsample_size=None, rng=None):
+                            subsample_size=None, rng=None, aggregate=False,
+                            workers=1, batch=None):
         r"""Pointwise confidence intervals by subsampling.
 
         Parameters
@@ -766,6 +809,13 @@ class SobolRankResult:
         rng : int or numpy.random.Generator, optional
             Random number generator or seed used to draw subsamples.
             If None, a new generator is initialized from system entropy.
+
+        aggregate : bool, default: False
+            If True, calculate intervals for the aggregated indices.
+        workers : int or map-like callable, default: 1
+            Parallel execution as described in `subsample`.
+        batch : int, optional
+            Maximum number of subsamples submitted at once; defaults to 64.
 
         Returns
         -------
@@ -817,6 +867,102 @@ class SobolRankResult:
         marginal, not simultaneous across multiple inputs or outputs,
         and are sensitive to the subsample size.
 
+        See Also
+        --------
+        subsample : Return the interval together with subsampling diagnostics.
+
+        References
+        ----------
+        .. [1] D. N. Politis and J. P. Romano, "Large Sample Confidence
+               Regions Based on Subsamples under Minimal Assumptions",
+               Annals of Statistics 22(4), 2031-2050, 1994.
+               :doi:`10.1214/aos/1176325770`
+        """
+        return self.subsample(
+            confidence_level, method=method, n_resamples=n_resamples,
+            subsample_size=subsample_size, rng=rng, aggregate=aggregate,
+            workers=workers, batch=batch,
+        ).confidence_interval
+
+    def subsample(self, confidence_level=0.95, *, method="symmetric",
+                  n_resamples=999, subsample_size=None, rng=None,
+                  aggregate=False, workers=1, batch=None):
+        r"""Estimate sampling uncertainty and return the subsampling diagnostics.
+
+        Parameters
+        ----------
+        confidence_level : float, default: 0.95
+            Pointwise confidence level, strictly between zero and one.
+        method : {'symmetric', 'equal_tailed'}, default: 'symmetric'
+            Invert the absolute or equal-tailed quantiles of subsampling errors.
+        n_resamples : int, default: 999
+            Number of subsamples drawn independently without replacement.
+        subsample_size : int, optional
+            Number of paired observations per subsample. At least four
+            and less than the original sample size. The default is
+            max(4, floor(n**0.7)), a heuristic.
+        rng : int or numpy.random.Generator, optional
+            Random-number generator or seed.
+        aggregate : bool, default: False
+            If True, calculate diagnostics for the variance-weighted
+            aggregate instead of the componentwise estimates.
+        workers : int or map-like callable, default: 1
+            Number of worker processes (-1 uses all available CPUs),
+            or a callable with signature workers(func, iterable) that
+            returns results in input order. For multiprocessing, the
+            main module must be importable by the worker processes.
+        batch : int, optional
+            Maximum number of subsamples submitted to workers at once.
+            The default is 64.
+
+        Returns
+        -------
+        result : SobolRankSubsampleResult
+            Confidence interval, raw subsampling distribution, standard
+            error, unscaled subsampling standard error and bias diagnostic.
+
+        Warns
+        -----
+        DegenerateDataWarning
+            At least one replicate distribution is constant or nonfinite.
+            Its interval and uncertainty diagnostics are NaN.
+
+        Notes
+        -----
+        Paired subsampling [1]_ avoids creating ties through repeated
+        observations. Let :math:`\widehat S_n` be the full-sample
+        estimate and :math:`\widehat S_{b,j}` the estimate on subsample
+        :math:`j`. Define the subsampling errors
+
+        .. math::
+
+            e_j = \sqrt{b/n}(\widehat S_{b,j}-\widehat S_n).
+
+        At confidence level :math:`1-\alpha`, the symmetric interval
+        uses the :math:`1-\alpha` quantile :math:`q` of
+        :math:`|e_j|` and has endpoints
+        :math:`\widehat S_n-q,\widehat S_n+q`.
+        The equal-tailed interval has endpoints
+        :math:`\widehat S_n-q_{1-\alpha/2},\widehat S_n-q_{\alpha/2}`
+        using quantiles of the signed errors.
+
+        The standard error estimates the full-sample uncertainty by
+        scaling the sample standard deviation of the replicates by
+        :math:`\sqrt{b/n}`. The reported bias is the unscaled difference
+        between the average subsample estimate and the full-sample
+        estimate; it is not a generally consistent estimate of the
+        full-sample bias. The raw distribution and its unscaled
+        standard deviation are also available for diagnostics.
+        No clipping or bias correction is performed.
+
+        These intervals are asymptotic and marginal, not simultaneous.
+        They require IID observations and a continuous, nondegenerate
+        root-n centered limiting distribution, with b growing and b/n
+        tending to zero. Finite-sample coverage is not guaranteed.
+        Aggregate statistics recompute variance weights on every
+        subsample. The random samples are generated in a fixed order
+        in the calling process, independently of the worker count.
+
         References
         ----------
         .. [1] D. N. Politis and J. P. Romano, "Large Sample Confidence
@@ -829,6 +975,8 @@ class SobolRankResult:
             raise ValueError("`confidence_level` must be strictly between 0 and 1.")
         if method not in ("symmetric", "equal_tailed"):
             raise ValueError("`method` must be 'symmetric' or 'equal_tailed'.")
+        if not isinstance(aggregate, (bool, np.bool_)):
+            raise ValueError("`aggregate` must be a boolean.")
 
         n = len(self._x)
         if n < 5:
@@ -852,23 +1000,53 @@ class SobolRankResult:
             raise ValueError("`subsample_size` must be at least four and "
                              "less than the number of observations.")
 
+        if batch is None:
+            batch = 64
+        try:
+            batch = operator.index(batch)
+        except TypeError as exc:
+            raise ValueError("`batch` must be a positive integer.") from exc
+        if batch < 1:
+            raise ValueError("`batch` must be a positive integer.")
+        if not callable(workers):
+            try:
+                workers = operator.index(workers)
+            except TypeError as exc:
+                raise ValueError("`workers` must be -1, a positive integer "
+                                 "or a map-like callable.") from exc
+            if workers != -1 and workers < 1:
+                raise ValueError("`workers` must be -1 or a positive integer.")
+
         rng = np.random.default_rng(rng)
-        estimate = self.first_order.ravel()
+        statistic = self.aggregated_first_order if aggregate else self.first_order
+        estimate = statistic.ravel()
         samples = np.empty((n_resamples, estimate.size), dtype=estimate.dtype)
-        # Recompute the rank estimator on each paired subsample. Ties
-        # cannot be introduced by sampling without replacement.
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", ConstantInputWarning)
-            for i in range(n_resamples):
-                idx = rng.choice(n, size=b, replace=False)
-                samples[i] = sobol_rank(self._x[idx], self._y[idx]).ravel()
+        y = self._y[:, None] if self._y.ndim == 1 else self._y
+        task = partial(_sobol_rank_subsample, aggregate=aggregate)
+        with MapWrapper(workers) as mapper:
+            for start in range(0, n_resamples, batch):
+                stop = min(start + batch, n_resamples)
+                selections = (rng.choice(n, size=b, replace=False)
+                              for _ in range(stop - start))
+                # Transfer only the selected observations to worker processes,
+                # not the whole design for each replicate.
+                subset = ((self._x[idx], y[idx]) for idx in selections)
+                samples[start:stop] = list(mapper(task, subset))
 
         valid = np.isfinite(estimate) & np.all(np.isfinite(samples), axis=0)
         valid[valid] = np.ptp(samples[:, valid], axis=0) > 0
         low = np.full_like(estimate, np.nan)
         high = np.full_like(estimate, np.nan)
+        std = np.full_like(estimate, np.nan)
+        raw_std = np.full_like(estimate, np.nan)
+        bias = np.full_like(estimate, np.nan)
         if np.any(valid):
-            errors = np.sqrt(b/n) * (samples[:, valid] - estimate[valid])
+            selected = samples[:, valid]
+            factor = np.sqrt(b/n)
+            raw_std[valid] = np.std(selected, axis=0, ddof=1)
+            std[valid] = factor * raw_std[valid]
+            bias[valid] = np.mean(selected, axis=0) - estimate[valid]
+            errors = factor * (selected - estimate[valid])
             if method == "symmetric":
                 radius = np.quantile(np.abs(errors), confidence_level, axis=0)
                 low[valid] = estimate[valid] - radius
@@ -883,12 +1061,74 @@ class SobolRankResult:
                           "the corresponding intervals are undefined.",
                           DegenerateDataWarning, stacklevel=2)
 
-        shape = self.first_order.shape
-        return ConfidenceInterval(low.reshape(shape), high.reshape(shape))
+        shape = statistic.shape
+        ci = ConfidenceInterval(low.reshape(shape), high.reshape(shape))
+        return SobolRankSubsampleResult(
+            ci, samples.T.reshape(shape + (n_resamples,)),
+            std.reshape(shape), raw_std.reshape(shape), bias.reshape(shape), b,
+        )
+
+    def plot(self, *, ax=None, aggregate=True, output=0, ci=None, labels=None):
+        """Plot first-order indices with optional precomputed intervals.
+
+        Parameters
+        ----------
+        ax : matplotlib.axes.Axes, optional
+            Axes on which to plot. If omitted, create new axes.
+        aggregate : bool, default: True
+            Plot the aggregated indices; if False, plot one output component.
+        output : int, default: 0
+            Output component when `aggregate` is False.
+        ci : ConfidenceInterval, optional
+            Precomputed interval matching the selected indices. A full
+            componentwise interval can be supplied when aggregate=False.
+        labels : sequence of str, optional
+            Labels of the input variables.
+
+        Returns
+        -------
+        ax : matplotlib.axes.Axes
+            The axes containing the plot. Matplotlib is only required
+            when this method is used.
+        """
+        if not isinstance(aggregate, (bool, np.bool_)):
+            raise ValueError("`aggregate` must be a boolean.")
+        if aggregate:
+            values = self.aggregated_first_order
+        else:
+            output = operator.index(output)
+            components = np.atleast_2d(self.first_order)
+            if not 0 <= output < len(components):
+                raise ValueError("`output` is outside the available components.")
+            values = components[output]
+
+        if ci is not None:
+            low, high = np.asarray(ci.low), np.asarray(ci.high)
+            if (not aggregate and low.shape == high.shape
+                    and low.shape == self.first_order.shape):
+                low, high = np.atleast_2d(low)[output], np.atleast_2d(high)[output]
+            if low.shape != values.shape or high.shape != values.shape:
+                raise ValueError("`ci` must match the plotted indices.")
+        if labels is None:
+            labels = [str(i + 1) for i in range(len(values))]
+        if len(labels) != len(values):
+            raise ValueError("`labels` must contain one entry per input.")
+
+        if ax is None:
+            import matplotlib.pyplot as plt
+            _, ax = plt.subplots()
+        positions = np.arange(len(values))
+        ax.plot(positions, values, "o", label="First order")
+        if ci is not None:
+            ax.vlines(positions, low, high, label="Confidence interval")
+        ax.set_xticks(positions, labels=labels)
+        ax.set_xlabel("Input")
+        ax.set_ylabel("Sobol' index")
+        return ax
 
 
 @xp_capabilities(np_only=True, reason="Uses NumPy sorting and validation.")
-def sobol_rank(x, y, *, return_result=False):
+def sobol_rank(x, y=None, *, model=None, return_result=False):
     r"""Estimate first-order Sobol' indices from paired sample data.
 
     Compute first-order global sensitivity indices using the rank-based
@@ -903,10 +1143,15 @@ def sobol_rank(x, y, *, return_result=False):
         variables are assumed to be independent and continuously
         distributed; observations in each column must be distinct.
         At least two observations are required.
-    y : array_like, shape (n,) or (n, s)
+    y : array_like, shape (n,) or (n, s), optional
         Real, finite model outputs paired with the rows of `x`. If there are
         multiple output variables, indices are computed separately for
-        each of the `s` columns.
+        each of the `s` columns. Supply either `y` or `model`, not both.
+    model : callable, optional
+        A vectorized callable accepting an array of shape (n, d) and
+        returning outputs of shape (n,) or (n, s). It is evaluated once
+        on the supplied design; no additional samples are generated.
+        The model must not modify its inputs.
     return_result : bool, default: False
         If True, return a result object retaining copies of the input data,
         with a method for computing subsampling confidence intervals.
@@ -918,8 +1163,9 @@ def sobol_rank(x, y, *, return_result=False):
         one-dimensional `y` or (s, d) for two-dimensional `y`.
         A constant output has undefined indices, so its entries are NaN.
         If `return_result` is True, the estimates are available in the
-        `first_order` attribute of the result, and confidence intervals
-        can be obtained with its `confidence_interval` method.
+        `first_order` attribute of the result. It also exposes
+        `aggregated_first_order` and methods `confidence_interval`,
+        `subsample` and `plot`.
 
     Warns
     -----
@@ -978,6 +1224,12 @@ def sobol_rank(x, y, *, return_result=False):
     estimated first-order indices is not constrained to one.
     No clipping or renormalization is performed.
 
+    For vector-valued responses the aggregated index is the sum of the
+    componentwise conditional-mean variances divided by the sum of the
+    componentwise variances, equivalently a variance-weighted mean of the
+    componentwise indices. Constant components contribute zero weight.
+    The aggregate is undefined when every output is constant.
+
     Tied input observations are rejected because their ordering is not
     defined by continuous ranks. Output ties are allowed. The function
     does not provide interaction or total-order indices. Pointwise
@@ -1034,31 +1286,65 @@ def sobol_rank(x, y, *, return_result=False):
     >>> y = np.column_stack((x[:, 0], x[:, 1]))
     >>> np.allclose(sobol_rank(x, y), [[1, 0, 0], [0, 1, 0]], atol=0.03)
     True
+
+    Evaluate a model directly and access the aggregated estimates and
+    subsampling diagnostics.
+
+    >>> res = sobol_rank(x, model=lambda z: z[:, :2], return_result=True)
+    >>> np.allclose(res.aggregated_first_order, [0.5, 0.5, 0], atol=0.03)
+    True
+    >>> diagnostics = res.subsample(n_resamples=19, rng=42, aggregate=True)
+    >>> diagnostics.subsampling_distribution.shape
+    (3, 19)
+    >>> diagnostics.standard_error.shape
+    (3,)
     """
-    x, y = np.asarray(x), np.asarray(y)
-    if x.ndim not in (1, 2) or y.ndim not in (1, 2):
-        raise ValueError("`x` and `y` must be one- or two-dimensional.")
-    scalar_output = y.ndim == 1
+    x = np.asarray(x)
+    if x.ndim not in (1, 2):
+        raise ValueError("`x` must be one- or two-dimensional.")
     x = x[:, None] if x.ndim == 1 else x
+    if len(x) < 2 or x.shape[1] == 0:
+        raise ValueError("`x` must contain at least two observations and one column.")
+    if x.dtype.kind not in "biuf" or not np.all(np.isfinite(x)):
+        raise ValueError("`x` must contain only finite real-valued observations.")
+    if (y is None) == (model is None):
+        raise ValueError("Supply exactly one of `y` and `model`.")
+    if model is not None:
+        if not callable(model):
+            raise ValueError("`model` must be callable.")
+        y = model(x)
+    y = np.asarray(y)
+    if y.ndim not in (1, 2):
+        raise ValueError("`y` must be one- or two-dimensional.")
+    scalar_output = y.ndim == 1
     y = y[:, None] if y.ndim == 1 else y
     if len(x) != len(y):
         raise ValueError("`x` and `y` must have the same number of rows.")
-    if len(x) < 2:
-        raise ValueError("At least two observations are required.")
-    if x.shape[1] == 0 or y.shape[1] == 0:
-        raise ValueError("`x` and `y` must contain at least one column.")
-    if x.dtype.kind not in "biuf" or y.dtype.kind not in "biuf":
-        raise ValueError("`x` and `y` must contain real-valued observations.")
-    if not np.all(np.isfinite(x)) or not np.all(np.isfinite(y)):
-        raise ValueError("`x` and `y` must contain only finite values.")
+    if y.shape[1] == 0:
+        raise ValueError("`y` must contain at least one column.")
+    if y.dtype.kind not in "biuf" or not np.all(np.isfinite(y)):
+        raise ValueError("`y` must contain only finite real-valued observations.")
 
     if not isinstance(return_result, (bool, np.bool_)):
         raise ValueError("`return_result` must be a boolean.")
     y_original = y[:, 0] if scalar_output else y
 
+    indices, aggregated, constant = _sobol_rank_estimate(x, y)
+    if np.any(constant):
+        warnings.warn("An output is constant; its Sobol' indices are undefined.",
+                      ConstantInputWarning, stacklevel=2)
+    first_order = indices[0] if scalar_output else indices
+    if return_result:
+        return SobolRankResult(first_order, x.copy(), y_original.copy(), aggregated)
+    return first_order
+
+
+def _sobol_rank_estimate(x, y, *, check_ties=True):
+    """Compute componentwise and aggregate estimates on validated 2D arrays."""
     # Removing a common origin before scaling preserves differences
     # between nearly equal, large outputs. If the subtraction overflows
     # for a column, scale that column first.
+    overflow_factor = np.ones(y.shape[1], dtype=np.result_type(y.dtype, np.float64))
     if y.dtype.kind in "iu":
         # Unsigned subtraction of the column minimum gives the exact
         # nonnegative integer differences, even for signed integer data.
@@ -1071,7 +1357,8 @@ def sobol_rank(x, y, *, return_result=False):
         overflow = ~np.all(np.isfinite(centered), axis=0)
         if np.any(overflow):
             z = y[:, overflow]
-            z = z / np.max(np.abs(z), axis=0)
+            overflow_factor[overflow] = np.max(np.abs(z), axis=0)
+            z = z / overflow_factor[overflow]
             centered[:, overflow] = z - z[0]
 
     scale = np.max(np.abs(centered), axis=0)
@@ -1079,19 +1366,16 @@ def sobol_rank(x, y, *, return_result=False):
     centered /= np.where(constant, 1, scale)
     centered -= np.mean(centered, axis=0)
     denominator = np.sum(centered**2, axis=0)
-    if np.any(constant):
-        warnings.warn("An output is constant; its Sobol' indices are undefined.",
-                      ConstantInputWarning, stacklevel=2)
-
     # Work on one input at a time; the outputs are sorted according to
     # the input ranks, not according to their own values.
     indices = np.empty((y.shape[1], x.shape[1]), dtype=centered.dtype)
     for i, xi in enumerate(x.T):
         order = np.argsort(xi)
-        sorted_x = xi[order]
-        if np.any(sorted_x[1:] == sorted_x[:-1]):
-            raise ValueError(f"Tied observations in input column {i}; "
-                             "the rank estimator requires distinct inputs.")
+        if check_ties:
+            sorted_x = xi[order]
+            if np.any(sorted_x[1:] == sorted_x[:-1]):
+                raise ValueError(f"Tied observations in input column {i}; "
+                                 "the rank estimator requires distinct inputs.")
         ordered = centered[order]
         numerator = np.sum(ordered[:-1] * ordered[1:], axis=0)
         numerator += ordered[-1] * ordered[0]
@@ -1099,7 +1383,27 @@ def sobol_rank(x, y, *, return_result=False):
                                   out=np.full_like(numerator, np.nan),
                                   where=denominator != 0)
 
-    first_order = indices[0] if scalar_output else indices
-    if return_result:
-        return SobolRankResult(first_order, x.copy(), y_original.copy())
-    return first_order
+    # Recover the relative unscaled variances without forming potentially
+    # overflowing squares. Constants have zero weight, not NaN weight.
+    valid = denominator > 0
+    if y.shape[1] == 1:
+        aggregated = indices[0].copy()
+    elif np.any(valid):
+        log_weight = (2*np.log(scale[valid]) + 2*np.log(overflow_factor[valid])
+                      + np.log(denominator[valid]))
+        with np.errstate(under="ignore"):
+            weights = np.exp(log_weight - np.max(log_weight))
+            weights /= np.sum(weights)
+        aggregated = weights @ indices[valid]
+    else:
+        aggregated = np.full(x.shape[1], np.nan, dtype=centered.dtype)
+    return indices, aggregated, constant
+
+
+def _sobol_rank_subsample(subset, *, aggregate):
+    # The full sample was checked for ties; sampling without replacement
+    # cannot create new ties. Workers never evaluate the model again.
+    x, y = subset
+    indices, aggregated, _ = _sobol_rank_estimate(x, y, check_ties=False)
+    return aggregated if aggregate else indices.ravel()
+

@@ -296,3 +296,29 @@ class SobolRankIntervalCoverage(Benchmark):
 
     def track_fraction_defined(self, results, method, problem, n):
         return float(np.mean(np.isfinite(self.widths)))
+
+
+
+class SobolRankSubsamplingCost(Benchmark):
+    """Cost of uncertainty diagnostics on vector-valued responses."""
+
+    params = ([256, 4096], [1, 8], [False, True])
+    param_names = ["n", "outputs", "aggregate"]
+    timeout = 120
+
+    def setup(self, n, outputs, aggregate):
+        rng = np.random.default_rng(951)
+        x = rng.random((n, 4))
+        y = rng.normal(size=(n, outputs)) + x[:, :1]
+        try:
+            self.result = stats.sobol_rank(x, y, return_result=True)
+        except AttributeError as exc:
+            raise NotImplementedError("Rank Sobol estimator unavailable") from exc
+        if not hasattr(self.result, "subsample"):
+            raise NotImplementedError("Subsampling diagnostics unavailable")
+
+    def time_subsample(self, n, outputs, aggregate):
+        self.result.subsample(n_resamples=99, aggregate=aggregate, rng=42)
+
+    def peakmem_subsample(self, n, outputs, aggregate):
+        self.result.subsample(n_resamples=99, aggregate=aggregate, rng=42)

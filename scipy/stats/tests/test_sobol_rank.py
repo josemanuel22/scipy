@@ -267,3 +267,148 @@ def test_confidence_interval_validation():
     res = stats.sobol_rank(x[:4], y[:4], return_result=True)
     with assert_raises(ValueError):
         res.confidence_interval()
+
+
+
+def test_rank_model_evaluated_once():
+    rng = np.random.default_rng(42)
+    x = rng.random((100, 3))
+    calls = []
+
+    def model(z):
+        calls.append(z.shape)
+        return np.column_stack((z[:, 0], 2*z[:, 1]))
+
+    res = stats.sobol_rank(x, model=model, return_result=True)
+    y = np.column_stack((x[:, 0], 2*x[:, 1]))
+    assert_allclose(res.first_order, stats.sobol_rank(x, y))
+    res.subsample(n_resamples=10, rng=3)
+    assert_equal(calls, [(100, 3)])
+    assert_allclose(stats.sobol_rank(x[:, 0], model=lambda z: z[:, 0]),
+                    stats.sobol_rank(x[:, 0], x[:, 0]))
+    with pytest.raises(ValueError):
+        stats.sobol_rank(x)
+    with pytest.raises(ValueError):
+        stats.sobol_rank(x, y, model=model)
+    with pytest.raises(ValueError):
+        stats.sobol_rank(x, model=42)
+    with pytest.raises(ValueError):
+        stats.sobol_rank(x, model=lambda z: z[:-1])
+
+
+def test_aggregated_rank_weighted_formula():
+    rng = np.random.default_rng(87)
+    x = rng.random((81, 3))
+    y = np.column_stack((x[:, 0], 3*x[:, 1], x[:, 0]*x[:, 2]))
+    res = stats.sobol_rank(x, y, return_result=True)
+    expected = np.average(res.first_order, weights=np.var(y, axis=0), axis=0)
+    assert_allclose(res.aggregated_first_order, expected, atol=1e-14)
+    # Orthogonal output changes preserve the trace-based index.
+    q, _ = np.linalg.qr(rng.normal(size=(3, 3)))
+    other = stats.sobol_rank(x, y @ q, return_result=True)
+    assert_allclose(other.aggregated_first_order, expected, atol=1e-14)
+    assert_allclose(stats.sobol_rank(x, y[:, 0], return_result=True)
+                    .aggregated_first_order, res.first_order[0])
+
+
+def test_aggregated_rank_extreme_scales_and_constants():
+    x = np.arange(12.).reshape(6, 2)
+    y = np.column_stack(([-1., 1., -0.5, 0.3, 0.9, -0.8],
+                         [0.2, 0.4, -0.3, 0.6, -0.9, 0.1]))
+    reference = stats.sobol_rank(x, y, return_result=True).aggregated_first_order
+    scaled = y * np.finfo(float).max
+    with np.errstate(over="raise", invalid="raise"):
+        actual = stats.sobol_rank(x, scaled, return_result=True)
+    assert_allclose(actual.aggregated_first_order, reference, atol=2e-13)
+    with pytest.warns(ConstantInputWarning):
+        actual = stats.sobol_rank(
+            x, np.column_stack((y, np.ones(len(x)))), return_result=True,
+        )
+    assert_allclose(actual.aggregated_first_order, reference, atol=1e-14)
+    with pytest.warns(ConstantInputWarning):
+        all_constant = stats.sobol_rank(x, np.ones((len(x), 2)), return_result=True)
+    assert np.all(np.isnan(all_constant.aggregated_first_order))
+
+
+def test_subsampling_diagnostics_against_direct_calls():
+    rng = np.random.default_rng(941)
+    x = rng.random((70, 4))
+    y = np.column_stack((rng.normal(size=70), x[:, 2]))
+    res = stats.sobol_rank(x, y, return_result=True)
+    n_resamples, b = 21, 17
+    for aggregate in (False, True):
+        got = res.subsample(n_resamples=n_resamples, subsample_size=b,
+                            aggregate=aggregate, rng=17, batch=4)
+        manual_rng = np.random.default_rng(17)
+        samples = []
+        for _ in range(n_resamples):
+            idx = manual_rng.choice(len(x), size=b, replace=False)
+            sub = stats.sobol_rank(x[idx], y[idx], return_result=True)
+            samples.append(sub.aggregated_first_order if aggregate
+                           else sub.first_order)
+        expected = np.stack(samples, axis=-1)
+        full = res.aggregated_first_order if aggregate else res.first_order
+        assert_allclose(got.subsampling_distribution, expected)
+        assert_equal(got.subsample_size, b)
+        raw_std = np.std(expected, axis=-1, ddof=1)
+        assert_allclose(got.subsampling_standard_error, raw_std)
+        assert_allclose(got.standard_error, np.sqrt(b/len(x))*raw_std)
+        assert_allclose(got.bias, np.mean(expected, axis=-1)-full)
+        ci = res.confidence_interval(n_resamples=n_resamples,
+                                     subsample_size=b, rng=17, aggregate=aggregate)
+        assert_allclose(got.confidence_interval.low, ci.low)
+        assert_allclose(got.confidence_interval.high, ci.high)
+
+
+def test_subsampling_worker_map_and_batch():
+    from concurrent.futures import ThreadPoolExecutor
+
+    rng = np.random.default_rng(678)
+    x = rng.random((60, 3))
+    y = x[:, 0] + x[:, 1]
+    result = stats.sobol_rank(x, y, return_result=True)
+    reference = result.subsample(n_resamples=23, rng=32, batch=5)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        actual = result.subsample(n_resamples=23, rng=32,
+                                  workers=pool.map, batch=7)
+    assert_array_equal(actual.subsampling_distribution,
+                       reference.subsampling_distribution)
+    assert_array_equal(actual.standard_error, reference.standard_error)
+    for kwargs in ({"batch": 0}, {"batch": 3.5}, {"workers": 0},
+                   {"workers": 1.5}, {"aggregate": "yes"}):
+        with pytest.raises(ValueError):
+            result.subsample(n_resamples=5, **kwargs)
+
+
+@pytest.mark.thread_unsafe
+def test_subsampling_process_workers():
+    rng = np.random.default_rng(195)
+    x = rng.random((50, 2))
+    result = stats.sobol_rank(x, x[:, 0] + x[:, 1], return_result=True)
+    serial = result.subsample(n_resamples=9, rng=7)
+    parallel = result.subsample(n_resamples=9, rng=7, workers=2, batch=3)
+    assert_array_equal(serial.subsampling_distribution,
+                       parallel.subsampling_distribution)
+
+
+@pytest.mark.thread_unsafe
+def test_sobol_rank_plot(mpl_agg):
+    import matplotlib.pyplot as plt
+    rng = np.random.default_rng(123)
+    x = rng.random((70, 2))
+    result = stats.sobol_rank(x, x, return_result=True)
+    ci = result.confidence_interval(n_resamples=11, rng=32, aggregate=True)
+    ax = result.plot(ci=ci, labels=["first", "second"])
+    try:
+        assert_equal(len(ax.lines[0].get_ydata()), 2)
+        assert_equal([tick.get_text() for tick in ax.get_xticklabels()],
+                     ["first", "second"])
+        assert_equal(len(ax.collections), 1)
+        with pytest.raises(ValueError):
+            result.plot(ax=ax, labels=["one"])
+        with pytest.raises(ValueError):
+            result.plot(ax=ax, aggregate=False, output=3)
+        full_ci = result.confidence_interval(n_resamples=11, rng=32)
+        result.plot(ax=ax, aggregate=False, output=1, ci=full_ci)
+    finally:
+        plt.close(ax.figure)
