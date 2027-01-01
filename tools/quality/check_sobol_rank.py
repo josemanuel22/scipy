@@ -34,6 +34,12 @@ def main():
     cov = Coverage(data_file=".coverage")
     cov.load()
     for function in (stats.sobol_rank,
+                     stats.sobol_knn,
+                     _sensitivity_analysis._sobol_sample_data,
+                     _sensitivity_analysis._sobol_centered_outputs,
+                     _sensitivity_analysis._sobol_aggregate,
+                     _sensitivity_analysis._sobol_knn_groups,
+                     _sensitivity_analysis._sobol_knn_closed,
                      _sensitivity_analysis._sobol_rank_estimate,
                      _sensitivity_analysis.SobolRankResult.confidence_interval,
                      _sensitivity_analysis.SobolRankResult.subsample,
@@ -44,11 +50,12 @@ def main():
     # Run the actual public API examples from the installed build.
     finder = doctest.DocTestFinder()
     runner = doctest.DocTestRunner(optionflags=doctest.ELLIPSIS)
-    for test in finder.find(stats.sobol_rank):
-        runner.run(test)
+    for function in (stats.sobol_rank, stats.sobol_knn):
+        for test in finder.find(function):
+            runner.run(test)
     result = runner.summarize(verbose=True)
     if result.attempted == 0 or result.failed:
-        raise RuntimeError("sobol_rank doctest check failed")
+        raise RuntimeError("Sobol API doctest check failed")
 
 
 if __name__ == "__main__":

@@ -23,12 +23,12 @@ platform/Python compatibility matrix:
 - **R cross-validation:** download the same bundle, install only
   R and CRAN sensitivity, and compare the seven paired samples.
 - **Targeted coverage:** require at least 90% executable-line coverage
-  for the public entry point, numerical core, confidence interval wrapper
+  for the public entry points, shared numerical helpers, confidence interval wrapper
   and subsampling method, including interval reuse.
   This threshold is separate from the coverage of the pre-existing
   sensitivity-analysis module. The workflow prints the missing lines
   if the threshold is not met.
-- **Examples:** run the `sobol_rank` docstring examples on the installed
+- **Examples:** run the `sobol_rank` and `sobol_knn` docstring examples on the installed
   SciPy package and fail if no examples execute or any example fails.
 - **ASV smoke:** run the sensitivity benchmark suite in quick mode.
   This checks that the benchmarks execute; noisy hosted-runner timings
@@ -234,3 +234,38 @@ res = stats.sobol_rank(x, model=regressor, return_result=True)
 Tests use protocol-compatible dummy objects, check shape and finite-value
 validation, and verify that the model is evaluated exactly once, including
 when subsequently requesting uncertainty estimates.
+
+
+## Group and total-order indices by nearest neighbors
+
+```python
+res = stats.sobol_knn(x, y, groups=[(0,), (1, 2)], n_neighbors=3)
+print(res.closed, res.total_order)
+```
+
+The new API leaves the cyclic rank estimator unchanged and reuses its
+sample validation, numerically stable centering and output aggregation.
+It uses exact Euclidean cKDTree queries on the conditioning columns:
+the squared differences of paired outputs estimate residual variance.
+It excludes each observation itself by row ID, including at tied input
+coordinates. Duplicate group/complement estimates are reused. The
+complement identity has the usual Sobol ANOVA interpretation for
+independent inputs and deterministic models. No clipping is performed;
+nearest-neighbor methods have smoothing bias, particularly in high
+conditioning dimensions. This API deliberately does not inherit the
+rank-specific subsampling intervals.
+
+Tests compare all outputs and groups to an independent brute-force
+implementation, check the analytical interaction and Ishigami models,
+scalar/vector responses, variance-weighted aggregation, input validation,
+duplicate rows, threading, model evaluation count, and numerical scaling.
+The existing regression and compatibility jobs execute the combined test
+file; the new public entry point and shared helpers are subject to the
+targeted 90% line-coverage gate. Reference-library comparisons still check
+the original cyclic estimator, not the new nearest-neighbor estimator.
+
+ASV additionally compares first- and total-order RMSE, end-to-end time,
+memory and model evaluation budgets with the existing pick-freeze method
+on equal evaluation budgets for interaction and Ishigami models, and
+times closed index estimation for various group sizes and neighbor counts.
+These are empirical comparisons, not a guarantee of higher accuracy.

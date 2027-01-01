@@ -337,3 +337,83 @@ class SobolRankSubsamplingCost(Benchmark):
             self.result.confidence_interval(
                 level, n_resamples=99, aggregate=aggregate, rng=42,
             )
+
+
+def _knn_comparison_problem(problem):
+    if problem == "ishigami":
+        d, model, first = _accuracy_problem("ishigami")
+        return d, model, first, np.array([1-first[1], first[1], 1-sum(first)])
+    # Centered unit-variance uniform inputs; one two-way interaction.
+    def model(x):
+        z = np.sqrt(12)*(x - 0.5)
+        return z[0]*z[1] + z[2]
+
+    return 3, model, np.array([0., 0., 0.5]), np.full(3, 0.5)
+
+
+class SobolKNNComparison(Benchmark):
+    """First and total-order error at identical model evaluation budgets."""
+
+    param_names = ["method", "problem", "n"]
+    params = [["knn", "pick_freeze"], ["interaction", "ishigami"], [256, 1024]]
+
+    def setup(self, method, problem, n):
+        if not hasattr(stats, "sobol_knn"):
+            raise NotImplementedError("Nearest-neighbor Sobol estimator unavailable")
+        d, self.model, self.first, self.total = _knn_comparison_problem(problem)
+        self.dists = [stats.uniform()] * d
+        self.budget = n*(d + 2)
+        stats.qmc.Sobol(1, rng=np.random.default_rng(0))
+
+    def _estimate(self, method, n, seed):
+        rng = np.random.default_rng(seed)
+        if method == "knn":
+            x = rng.random((self.budget, len(self.dists)))
+            res = stats.sobol_knn(x, self.model(x.T), n_neighbors=3)
+            return res.closed, res.total_order
+        res = stats.sobol_indices(func=self.model, n=n, dists=self.dists, rng=rng)
+        return res.first_order, res.total_order
+
+    def time_end_to_end(self, method, problem, n):
+        self._estimate(method, n, 84214)
+
+    def peakmem_end_to_end(self, method, problem, n):
+        self._estimate(method, n, 84214)
+
+    def track_rmse_first_order(self, method, problem, n):
+        errors = [(self._estimate(method, n, seed)[0]-self.first)**2
+                  for seed in range(16)]
+        return float(np.sqrt(np.mean(errors)))
+
+    def track_rmse_total_order(self, method, problem, n):
+        errors = [(self._estimate(method, n, seed)[1]-self.total)**2
+                  for seed in range(16)]
+        return float(np.sqrt(np.mean(errors)))
+
+    def track_model_evaluations(self, method, problem, n):
+        return self.budget
+
+    track_model_evaluations.unit = "evaluations"
+
+
+class SobolKNNGroupCost(Benchmark):
+    """Tree query cost for closed groups of different sizes."""
+
+    param_names = ["n", "group_size", "n_neighbors"]
+    params = [[1024, 4096], [1, 2, 4], [1, 5]]
+
+    def setup(self, n, group_size, n_neighbors):
+        if not hasattr(stats, "sobol_knn"):
+            raise NotImplementedError("Nearest-neighbor Sobol estimator unavailable")
+        rng = np.random.default_rng(674)
+        self.x = rng.random((n, 5))
+        self.y = self.x[:, 0]*self.x[:, 1] + self.x[:, 2]
+        self.groups = [tuple(range(group_size))]
+
+    def time_group(self, n, group_size, n_neighbors):
+        stats.sobol_knn(self.x, self.y, groups=self.groups,
+                        n_neighbors=n_neighbors, total_order=False)
+
+    def peakmem_group(self, n, group_size, n_neighbors):
+        stats.sobol_knn(self.x, self.y, groups=self.groups,
+                        n_neighbors=n_neighbors, total_order=False)
