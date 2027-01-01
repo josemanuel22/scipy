@@ -412,3 +412,69 @@ def test_sobol_rank_plot(mpl_agg):
         result.plot(ax=ax, aggregate=False, output=1, ci=full_ci)
     finally:
         plt.close(ax.figure)
+
+
+@pytest.mark.thread_unsafe
+def test_reuse_subsampling_intervals():
+    import copy
+    import importlib
+    from unittest.mock import patch
+
+    rng = np.random.default_rng(42)
+    x = rng.random((80, 4))
+    y = np.column_stack((x[:, 0] + x[:, 1], 3*x[:, 2]))
+    res = stats.sobol_rank(x, y, return_result=True)
+    for aggregate in (False, True):
+        sample_rng = np.random.default_rng(77)
+        inf = res.subsample(0.9, method="equal_tailed", rng=sample_rng,
+                            aggregate=aggregate, subsample_size=17, n_resamples=41)
+        assert_equal(inf.sample_size, len(x))
+        assert_equal(inf.confidence_level, 0.9)
+        assert_equal(inf.method, "equal_tailed")
+        assert_array_equal(inf.interval().low, inf.confidence_interval.low)
+        assert_array_equal(inf.interval().high, inf.confidence_interval.high)
+        distribution = inf.subsampling_distribution.copy()
+        low = inf.confidence_interval.low.copy()
+        high = inf.confidence_interval.high.copy()
+        rng_state = copy.deepcopy(sample_rng.bit_generator.state)
+
+        expected = {}
+        for level in (0.9, 0.95, 0.99):
+            for method in ("symmetric", "equal_tailed"):
+                expected[level, method] = res.confidence_interval(
+                    level, method=method, rng=77, aggregate=aggregate,
+                    subsample_size=17, n_resamples=41,
+                )
+
+        # A reused interval must not compute the underlying rank estimator.
+        module = importlib.import_module(type(inf).__module__)
+        with patch.object(module, "_sobol_rank_estimate",
+                          side_effect=AssertionError("unexpected rank evaluation")):
+            for (level, method), reference in expected.items():
+                actual = inf.interval(level, method=method)
+                assert_array_equal(actual.low, reference.low)
+                assert_array_equal(actual.high, reference.high)
+            ci90, ci99 = inf.interval(0.90), inf.interval(0.99)
+            assert np.all(ci99.low <= ci90.low)
+            assert np.all(ci99.high >= ci90.high)
+
+        assert_equal(sample_rng.bit_generator.state, rng_state)
+        assert_array_equal(inf.subsampling_distribution, distribution)
+        assert_array_equal(inf.confidence_interval.low, low)
+        assert_array_equal(inf.confidence_interval.high, high)
+
+
+def test_reuse_subsampling_interval_degenerate_and_validation():
+    x = np.arange(10.)
+    with pytest.warns(ConstantInputWarning):
+        res = stats.sobol_rank(x, np.ones_like(x), return_result=True)
+    with pytest.warns(DegenerateDataWarning):
+        inf = res.subsample(n_resamples=5, rng=21)
+    with pytest.warns(DegenerateDataWarning):
+        ci = inf.interval(0.99, method="equal_tailed")
+    assert np.all(np.isnan(ci.low))
+    assert np.all(np.isnan(ci.high))
+    for kwargs in ({"confidence_level": 0.}, {"confidence_level": 1.},
+                   {"confidence_level": np.nan}, {"method": "unknown"}):
+        with pytest.raises(ValueError):
+            inf.interval(**kwargs)

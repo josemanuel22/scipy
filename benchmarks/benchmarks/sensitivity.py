@@ -316,9 +316,24 @@ class SobolRankSubsamplingCost(Benchmark):
             raise NotImplementedError("Rank Sobol estimator unavailable") from exc
         if not hasattr(self.result, "subsample"):
             raise NotImplementedError("Subsampling diagnostics unavailable")
+        self.diagnostics = self.result.subsample(
+            n_resamples=99, aggregate=aggregate, rng=42,
+        )
 
     def time_subsample(self, n, outputs, aggregate):
         self.result.subsample(n_resamples=99, aggregate=aggregate, rng=42)
 
     def peakmem_subsample(self, n, outputs, aggregate):
         self.result.subsample(n_resamples=99, aggregate=aggregate, rng=42)
+
+    def time_reuse_three_interval_levels(self, n, outputs, aggregate):
+        if not hasattr(self.diagnostics, "interval"):
+            raise NotImplementedError("Interval reuse unavailable")
+        for level in (0.90, 0.95, 0.99):
+            self.diagnostics.interval(level)
+
+    def time_recompute_three_interval_levels(self, n, outputs, aggregate):
+        for level in (0.90, 0.95, 0.99):
+            self.result.confidence_interval(
+                level, n_resamples=99, aggregate=aggregate, rng=42,
+            )

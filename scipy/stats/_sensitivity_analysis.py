@@ -756,6 +756,12 @@ class SobolRankSubsampleResult:
         full-sample estimator. No bias correction is applied.
     subsample_size : int
         Number of observations in each subsample.
+    sample_size : int
+        Number of observations in the original sample.
+    confidence_level : float
+        Level used for the stored confidence interval.
+    method : str
+        Method used for the stored confidence interval.
     """
 
     confidence_interval: ConfidenceInterval
@@ -764,6 +770,59 @@ class SobolRankSubsampleResult:
     subsampling_standard_error: np.ndarray
     bias: np.ndarray
     subsample_size: int
+    sample_size: int
+    confidence_level: float
+    method: str
+    _estimate: np.ndarray = field(repr=False)
+
+    def interval(self, confidence_level=None, *, method=None):
+        """Recalculate a pointwise interval from the stored subsamples.
+
+        Parameters
+        ----------
+        confidence_level : float, optional
+            Confidence level strictly between zero and one. Defaults to
+            the level used for the stored confidence interval.
+        method : {'symmetric', 'equal_tailed'}, optional
+            Quantile inversion method. Defaults to the method used for
+            the stored confidence interval.
+
+        Returns
+        -------
+        ci : ConfidenceInterval
+            Interval with the same shape as the original statistic.
+
+        Warns
+        -----
+        DegenerateDataWarning
+            At least one replicate distribution is constant or nonfinite.
+            Its interval is undefined.
+
+        Notes
+        -----
+        This computes new quantiles of the same scaled subsampling errors.
+        It does not evaluate the model, sort observations, draw new
+        subsamples, or modify the stored confidence interval. See
+        `SobolRankResult.subsample` for the statistical assumptions.
+        """
+        if confidence_level is None:
+            confidence_level = self.confidence_level
+        if method is None:
+            method = self.method
+        confidence_level = _sobol_rank_validate_interval(confidence_level, method)
+        estimate = self._estimate.ravel()
+        samples = self.subsampling_distribution.reshape(estimate.size, -1).T
+        valid = _sobol_rank_valid_subsamples(estimate, samples)
+        factor = np.sqrt(self.subsample_size/self.sample_size)
+        low, high = _sobol_rank_interval_from_samples(
+            estimate, samples, valid, factor, confidence_level, method,
+        )
+        if not np.all(valid):
+            warnings.warn("Some subsampling distributions are degenerate; "
+                          "the corresponding intervals are undefined.",
+                          DegenerateDataWarning, stacklevel=2)
+        return ConfidenceInterval(low.reshape(self._estimate.shape),
+                                  high.reshape(self._estimate.shape))
 
 
 @dataclass
@@ -961,7 +1020,9 @@ class SobolRankResult:
         tending to zero. Finite-sample coverage is not guaranteed.
         Aggregate statistics recompute variance weights on every
         subsample. The random samples are generated in a fixed order
-        in the calling process, independently of the worker count.
+        in the calling process, independently of the worker count. Use
+        the result's `interval` method to obtain other confidence levels
+        or interval methods from those same draws without resampling.
 
         References
         ----------
@@ -970,11 +1031,7 @@ class SobolRankResult:
                Annals of Statistics 22(4), 2031-2050, 1994.
                :doi:`10.1214/aos/1176325770`
         """
-        confidence_level = float(confidence_level)
-        if not 0 < confidence_level < 1:
-            raise ValueError("`confidence_level` must be strictly between 0 and 1.")
-        if method not in ("symmetric", "equal_tailed"):
-            raise ValueError("`method` must be 'symmetric' or 'equal_tailed'.")
+        confidence_level = _sobol_rank_validate_interval(confidence_level, method)
         if not isinstance(aggregate, (bool, np.bool_)):
             raise ValueError("`aggregate` must be a boolean.")
 
@@ -1033,29 +1090,19 @@ class SobolRankResult:
                 subset = ((self._x[idx], y[idx]) for idx in selections)
                 samples[start:stop] = list(mapper(task, subset))
 
-        valid = np.isfinite(estimate) & np.all(np.isfinite(samples), axis=0)
-        valid[valid] = np.ptp(samples[:, valid], axis=0) > 0
-        low = np.full_like(estimate, np.nan)
-        high = np.full_like(estimate, np.nan)
+        valid = _sobol_rank_valid_subsamples(estimate, samples)
+        factor = np.sqrt(b/n)
         std = np.full_like(estimate, np.nan)
         raw_std = np.full_like(estimate, np.nan)
         bias = np.full_like(estimate, np.nan)
         if np.any(valid):
             selected = samples[:, valid]
-            factor = np.sqrt(b/n)
             raw_std[valid] = np.std(selected, axis=0, ddof=1)
             std[valid] = factor * raw_std[valid]
             bias[valid] = np.mean(selected, axis=0) - estimate[valid]
-            errors = factor * (selected - estimate[valid])
-            if method == "symmetric":
-                radius = np.quantile(np.abs(errors), confidence_level, axis=0)
-                low[valid] = estimate[valid] - radius
-                high[valid] = estimate[valid] + radius
-            else:
-                alpha = 1 - confidence_level
-                q_low, q_high = np.quantile(errors, [alpha/2, 1-alpha/2], axis=0)
-                low[valid] = estimate[valid] - q_high
-                high[valid] = estimate[valid] - q_low
+        low, high = _sobol_rank_interval_from_samples(
+            estimate, samples, valid, factor, confidence_level, method,
+        )
         if not np.all(valid):
             warnings.warn("Some subsampling distributions are degenerate; "
                           "the corresponding intervals are undefined.",
@@ -1066,6 +1113,7 @@ class SobolRankResult:
         return SobolRankSubsampleResult(
             ci, samples.T.reshape(shape + (n_resamples,)),
             std.reshape(shape), raw_std.reshape(shape), bias.reshape(shape), b,
+            n, confidence_level, method, statistic.copy(),
         )
 
     def plot(self, *, ax=None, aggregate=True, output=0, ci=None, labels=None):
@@ -1125,6 +1173,40 @@ class SobolRankResult:
         ax.set_xlabel("Input")
         ax.set_ylabel("Sobol' index")
         return ax
+
+
+def _sobol_rank_validate_interval(confidence_level, method):
+    confidence_level = float(confidence_level)
+    if not 0 < confidence_level < 1:
+        raise ValueError("`confidence_level` must be strictly between 0 and 1.")
+    if method not in ("symmetric", "equal_tailed"):
+        raise ValueError("`method` must be 'symmetric' or 'equal_tailed'.")
+    return confidence_level
+
+
+def _sobol_rank_valid_subsamples(estimate, samples):
+    valid = np.isfinite(estimate) & np.all(np.isfinite(samples), axis=0)
+    valid[valid] = np.ptp(samples[:, valid], axis=0) > 0
+    return valid
+
+
+def _sobol_rank_interval_from_samples(estimate, samples, valid, factor,
+                                     confidence_level, method):
+    """Apply the same interval formula to original or reused draws."""
+    low = np.full_like(estimate, np.nan)
+    high = np.full_like(estimate, np.nan)
+    if np.any(valid):
+        errors = factor * (samples[:, valid] - estimate[valid])
+        if method == "symmetric":
+            radius = np.quantile(np.abs(errors), confidence_level, axis=0)
+            low[valid] = estimate[valid] - radius
+            high[valid] = estimate[valid] + radius
+        else:
+            alpha = 1 - confidence_level
+            q_low, q_high = np.quantile(errors, [alpha/2, 1-alpha/2], axis=0)
+            low[valid] = estimate[valid] - q_high
+            high[valid] = estimate[valid] - q_low
+    return low, high
 
 
 @xp_capabilities(np_only=True, reason="Uses NumPy sorting and validation.")
@@ -1298,6 +1380,13 @@ def sobol_rank(x, y=None, *, model=None, return_result=False):
     (3, 19)
     >>> diagnostics.standard_error.shape
     (3,)
+
+    Reuse the same draws to calculate other confidence levels.
+
+    >>> ci90 = diagnostics.interval(0.90)
+    >>> ci99 = diagnostics.interval(0.99)
+    >>> bool(np.all(ci99.high - ci99.low >= ci90.high - ci90.low))
+    True
     """
     x = np.asarray(x)
     if x.ndim not in (1, 2):
