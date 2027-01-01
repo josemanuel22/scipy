@@ -36,7 +36,9 @@ def main():
     for function in (stats.sobol_rank,
                      _sensitivity_analysis._sobol_rank_estimate,
                      _sensitivity_analysis.SobolRankResult.confidence_interval,
-                     _sensitivity_analysis.SobolRankResult.subsample):
+                     _sensitivity_analysis.SobolRankResult.subsample,
+                     _sensitivity_analysis.SobolRankSubsampleResult.interval,
+                     _sensitivity_analysis._sobol_rank_interval_from_samples):
         check_function_coverage(cov, function)
 
     # Run the actual public API examples from the installed build.

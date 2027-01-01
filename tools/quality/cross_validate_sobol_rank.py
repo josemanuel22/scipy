@@ -164,10 +164,30 @@ def compare_subsamples(backend, x, y, directory):
     for key, expected in diagnostics_ref.items():
         np.testing.assert_allclose(getattr(diagnostics, key), expected,
                                    rtol=RTOL, atol=ATOL, err_msg=key)
+    # Compare reused intervals with quantiles calculated directly from
+    # the normalized external draws, without calling the candidate estimator.
+    errors = np.sqrt(b/len(x))*(corrected - full[:, None])
+    interval_errors = {}
+    for level in (0.90, 0.95, 0.99):
+        for method in ("symmetric", "equal_tailed"):
+            if method == "symmetric":
+                radius = np.quantile(np.abs(errors), level, axis=-1)
+                low, high = full-radius, full+radius
+            else:
+                alpha = 1-level
+                q_low, q_high = np.quantile(errors, [alpha/2, 1-alpha/2], axis=-1)
+                low, high = full-q_high, full-q_low
+            ci = diagnostics.interval(level, method=method)
+            np.testing.assert_allclose(ci.low, low, rtol=RTOL, atol=ATOL)
+            np.testing.assert_allclose(ci.high, high, rtol=RTOL, atol=ATOL)
+            interval_errors[f"{level}:{method}"] = float(max(
+                np.max(np.abs(ci.low-low)), np.max(np.abs(ci.high-high)),
+            ))
     return {
         "subsample_size": b,
         "n_resamples": repetitions,
         "checks": checks,
+        "reused_interval_errors": interval_errors,
         "max_diagnostic_errors": {
             name: float(np.max(np.abs(getattr(diagnostics, name)-value)))
             for name, value in diagnostics_ref.items()

@@ -24,7 +24,7 @@ platform/Python compatibility matrix:
   R and CRAN sensitivity, and compare the seven paired samples.
 - **Targeted coverage:** require at least 90% executable-line coverage
   for the public entry point, numerical core, confidence interval wrapper
-  and subsampling method.
+  and subsampling method, including interval reuse.
   This threshold is separate from the coverage of the pre-existing
   sensitivity-analysis module. The workflow prints the missing lines
   if the threshold is not met.
@@ -195,3 +195,25 @@ the focused compatibility test environments.
 
 The additional ASV benchmark measures the time and peak memory of
 subsampling diagnostics for scalar/vector outputs and aggregate mode.
+
+
+### Reusing subsample estimates
+
+A subsampling result keeps the full-sample estimate and the sample sizes
+needed to calculate new quantile intervals from its existing distribution:
+
+```python
+inf = res.subsample(rng=42, n_resamples=199, aggregate=True)
+ci90 = inf.interval(0.90)
+ci95 = inf.interval(0.95)
+ci99 = inf.interval(0.99)
+ci_equal_tailed = inf.interval(0.95, method="equal_tailed")
+```
+
+This changes neither the stored interval nor the draws. Inference still
+uses the same pointwise asymptotic procedure; arbitrary confidence levels
+do not establish simultaneous coverage. The tests compare the reused
+intervals to fresh runs driven by exactly the same random seed, verify
+non-mutation and absence of rank-estimator calls, and check degenerate
+replicate distributions. ASV compares the cost of obtaining three levels
+with reuse versus recalculation.
