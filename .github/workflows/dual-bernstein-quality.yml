@@ -1,0 +1,120 @@
+name: Dual Bernstein quality gate
+
+on:
+  push:
+    branches:
+      - dual-bernstein-quality
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dual-bernstein-quality-${{ github.ref }}-${{ github.sha }}
+  cancel-in-progress: true
+
+env:
+  OPENBLAS_NUM_THREADS: "1"
+  OMP_NUM_THREADS: "1"
+  MKL_NUM_THREADS: "1"
+
+jobs:
+  lint:
+    name: SciPy lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: "3.13"
+      - name: Install lint tools from SciPy's dependency groups
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install --group lint --group dev-cli
+      - name: Check changed files using SciPy's lint configuration
+        run: spin lint --diff-against origin/main --no-cython
+
+  build-wheel:
+    name: Build SciPy wheel once
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: recursive
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: "3.13"
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gfortran g++ ninja-build \
+            pkg-config libopenblas-dev liblapack-dev libgmp-dev libmpfr-dev \
+            libsuitesparse-dev libmpc-dev
+      - name: Build SciPy and collect its runtime dependency wheels
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip wheel . -v --wheel-dir "$RUNNER_TEMP/scipy-wheel"
+          sha256sum "$RUNNER_TEMP/scipy-wheel/"*.whl
+      - name: Upload the exact wheel and runtime dependencies
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: dual-bernstein-wheel-${{ github.sha }}
+          path: ${{ runner.temp }}/scipy-wheel/*.whl
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  regression:
+    name: SciPy regression, docs and benchmark smoke
+    needs: build-wheel
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
+        with:
+          name: dual-bernstein-wheel-${{ github.sha }}
+          path: ${{ runner.temp }}/scipy-wheel
+      - name: Install shared wheel, system libraries and testing tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgfortran5 \
+            libopenblas-dev liblapack-dev libgmp-dev libmpfr-dev \
+            libsuitesparse-dev libmpc-dev
+          python -m pip install --upgrade pip
+          python -m pip install --no-index --find-links "$RUNNER_TEMP/scipy-wheel" \
+            "$RUNNER_TEMP/scipy-wheel/"scipy-*.whl
+          python -c 'from importlib.metadata import version; print("numpy==" + version("numpy")); print("scipy==" + version("scipy"))' > "$RUNNER_TEMP/wheel-constraints.txt"
+          python -m pip install -c "$RUNNER_TEMP/wheel-constraints.txt" \
+            --group test-core --group test-hypothesis --group optional-runtime-deps \
+            --group bench pytest-cov
+      - name: Run installed tests and examples
+        working-directory: ${{ runner.temp }}
+        run: |
+          python -m pytest -q --pyargs scipy.special.tests.test_bernstein
+          python - <<'PY'
+          import doctest
+          from scipy.special import _bernstein
+          failed, tried = doctest.testmod(_bernstein, verbose=True)
+          assert not failed and tried >= 3
+          PY
+      - name: Run ASV benchmarks in quick mode
+        working-directory: benchmarks
+        run: |
+          asv machine --yes
+          asv run --python=same --quick --show-stderr --dry-run \
+            --launch-method forkserver --bench 'special\.DualBernstein'
