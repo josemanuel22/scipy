@@ -1688,7 +1688,7 @@ def sobol_knn(x, y=None, *, model=None, groups=None, n_neighbors=1,
 
     See Also
     --------
-    sobol_rank : Cyclic rank estimator of first-order indices.
+    sobol_rank : Rank-based estimator of first-order indices.
     sobol_indices : Pick-freeze first-order and total-order estimators.
     scipy.spatial.cKDTree : Nearest-neighbor search.
 
@@ -1724,18 +1724,22 @@ def sobol_knn(x, y=None, *, model=None, groups=None, n_neighbors=1,
         \frac{\sum_{i=1}^n\sum_{j\in N_k(i;A)}(y_i-y_j)^2}
              {2k\sum_{i=1}^n(y_i-\bar y)^2}.
 
-    This is the residual-variance estimator of [1]_ for k=1,
-    normalized by the empirical variance, and averages the squared
-    differences over k neighbors for larger k. It relates to the
-    paired-sample sensitivity framework of [2]_ and [3]_.
+    For k=1, this is the squared-difference residual-variance estimator
+    described in [1]_, Equation (7), with earlier work in [2]_, normalized
+    by the empirical variance. For larger k, this implementation averages
+    squared differences over k neighbors. The related estimator in [3]_
+    instead uses sample splitting and cross-products. See [4]_ and [5]_
+    for sensitivity analysis based on paired samples.
     Unlike the cyclic estimator in `sobol_rank`, the nearest-neighbor
     graph can be directed, with unequal in-degrees. The estimate
     is not necessarily identical even for singleton groups.
 
-    Exact Euclidean queries use a spatial tree [4]_. Self-neighbors
+    Exact Euclidean queries use a spatial tree [6]_. Self-neighbors
     are excluded even when input rows coincide. Ties in distance can
     be resolved in the tree's internal order; results with ties can
-    depend on the ordering of rows. The coordinates are represented
+    depend on the ordering of rows. In particular, deterministic tie
+    selection can lead to inconsistency; the random tie-breaking scheme
+    in [5]_ is not implemented here. The coordinates are represented
     in double precision for the search. No clipping or normalization
     of the estimates is applied; sampling error can produce negative
     closed indices or total-order indices above one.
@@ -1749,19 +1753,27 @@ def sobol_knn(x, y=None, *, model=None, groups=None, n_neighbors=1,
 
     References
     ----------
-    .. [1] L. Devroye, L. Györfi, G. Lugosi and H. Walk, "A nearest
+    .. [1] E. Liitiäinen, F. Corona and A. Lendasse, "Residual variance
+           estimation using a nearest neighbor statistic", Journal of
+           Multivariate Analysis 101(4), 811-823, 2010.
+           :doi:`10.1016/j.jmva.2009.12.020`
+    .. [2] L. Devroye, D. Schäfer, L. Györfi and H. Walk, "The estimation
+           problem of minimum mean squared error", Statistics & Decisions
+           21(1), 15-28, 2003.
+           :doi:`10.1524/stnd.21.1.15.20315`
+    .. [3] L. Devroye, L. Györfi, G. Lugosi and H. Walk, "A nearest
            neighbor estimate of the residual variance", Electronic
            Journal of Statistics 12(1), 1752-1778, 2018.
            :doi:`10.1214/18-EJS1438`
-    .. [2] F. Gamboa, P. Gremaud, T. Klein and A. Lagnoux, "Global
+    .. [4] F. Gamboa, P. Gremaud, T. Klein and A. Lagnoux, "Global
            sensitivity analysis: A novel generation of mighty estimators
            based on rank statistics", Bernoulli 28(4), 2345-2374, 2022.
            :doi:`10.3150/21-BEJ1421`
-    .. [3] B. Broto, F. Bachoc and M. Depecker, "Variance Reduction for
+    .. [5] B. Broto, F. Bachoc and M. Depecker, "Variance Reduction for
            Estimation of Shapley Effects and Adaptation to Unknown Input
            Distribution", SIAM/ASA Journal on Uncertainty Quantification
            8(2), 693-716, 2020. :doi:`10.1137/18M1234631`
-    .. [4] S. Maneewongvatana and D. M. Mount, "Analysis of approximate
+    .. [6] S. Maneewongvatana and D. M. Mount, "Analysis of approximate
            nearest neighbor searching with clustered point sets", 1999.
            https://arxiv.org/abs/cs/9901013
 
