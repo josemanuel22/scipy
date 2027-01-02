@@ -849,6 +849,8 @@ class SobolRankResult:
     aggregated_first_order: np.ndarray
     n_lags: int = 1
     cyclic: bool = True
+    _tie_breakers: dict[int, np.ndarray] = field(default_factory=dict,
+                                               repr=False)
 
     def confidence_interval(self, confidence_level=0.95, *,
                             method="symmetric", n_resamples=999,
@@ -898,8 +900,9 @@ class SobolRankResult:
 
         Notes
         -----
-        Subsampling [1]_ avoids creating ties in the inputs through
-        repeated observations. Let :math:`\widehat S_n` be the full-sample
+        Subsampling [1]_ avoids creating new ties through repeated
+        observations. Existing ties use the random tie-breaking priorities
+        of the full-sample estimate. Let :math:`\widehat S_n` be the full-sample
         estimate and :math:`\widehat S_{b,j}` the estimate from subsample
         :math:`j` of size :math:`b`. Define the subsampling errors
 
@@ -995,8 +998,9 @@ class SobolRankResult:
 
         Notes
         -----
-        Paired subsampling [1]_ avoids creating ties through repeated
-        observations. Let :math:`\widehat S_n` be the full-sample
+        Paired subsampling [1]_ avoids creating new ties through repeated
+        observations. The random tie-breaking priorities of the full sample
+        are retained on each subsample. Let :math:`\widehat S_n` be the full-sample
         estimate and :math:`\widehat S_{b,j}` the estimate on subsample
         :math:`j`. Define the subsampling errors
 
@@ -1098,7 +1102,10 @@ class SobolRankResult:
                               for _ in range(stop - start))
                 # Transfer only the selected observations to worker processes,
                 # not the whole design for each replicate.
-                subset = ((self._x[idx], y[idx]) for idx in selections)
+                subset = ((self._x[idx], y[idx],
+                           {i: keys[idx]
+                            for i, keys in self._tie_breakers.items()})
+                          for idx in selections)
                 samples[start:stop] = list(mapper(task, subset))
 
         valid = _sobol_rank_valid_subsamples(estimate, samples)
@@ -1222,7 +1229,7 @@ def _sobol_rank_interval_from_samples(estimate, samples, valid, factor,
 
 @xp_capabilities(np_only=True, reason="Uses NumPy sorting and validation.")
 def sobol_rank(x, y=None, *, model=None, return_result=False,
-               n_lags=1, cyclic=None):
+               n_lags=1, cyclic=None, rng=None):
     r"""Estimate first-order Sobol' indices from paired sample data.
 
     Compute first-order global sensitivity indices using the rank-based
@@ -1234,9 +1241,10 @@ def sobol_rank(x, y=None, *, model=None, return_result=False,
     x : array_like, shape (n, d) or (n,)
         Real, finite input observations. Rows represent the `n` independent
         realizations and columns the `d` input variables. The input
-        variables are assumed to be independent and continuously
-        distributed; observations in each column must be distinct.
-        At least two observations are required.
+        variables are assumed to be independent. Continuous, discrete
+        and mixed real-valued inputs are accepted; tied observations
+        within each column are ordered randomly. At least two observations
+        are required.
     y : array_like, shape (n,) or (n, s), optional
         Real, finite model outputs paired with the rows of `x`. If there are
         multiple output variables, indices are computed separately for
@@ -1259,6 +1267,11 @@ def sobol_rank(x, y=None, *, model=None, return_result=False,
         If False, use only pairs within the sample. The default (None)
         preserves the cyclic estimator for one lag and uses noncyclic
         pairs when averaging multiple lags.
+    rng : int or numpy.random.Generator, optional
+        Random number generator or seed for uniformly breaking ties in
+        each input column. If None, a new generator is initialized from
+        system entropy. When there are no input ties, the estimate is
+        deterministic and no random numbers are drawn.
 
     Returns
     -------
@@ -1345,8 +1358,8 @@ def sobol_rank(x, y=None, *, model=None, return_result=False,
     the residual variance. By default this function uses the cyclic
     rank-based estimator of [1]_.
 
-    The assumptions for consistency and asymptotic normality are
-    discussed in [1]_. Although the population indices are between zero
+    The assumptions for consistency and asymptotic normality for
+    continuous inputs are discussed in [1]_. Although the population indices are between zero
     and one, finite-sample estimates can be negative, and the sum of
     estimated first-order indices is not constrained to one.
     No clipping or renormalization is performed.
@@ -1357,8 +1370,13 @@ def sobol_rank(x, y=None, *, model=None, return_result=False,
     componentwise indices. Constant components contribute zero weight.
     The aggregate is undefined when every output is constant.
 
-    Tied input observations are rejected because their ordering is not
-    defined by continuous ranks. Output ties are allowed. The function
+    Tied input observations are ordered uniformly at random, independently
+    of the outputs, following the tie-breaking convention of Chatterjee
+    [6]_. A separate random ordering is used for each tied input column.
+    The same ordering is shared by all output components and lags and
+    retained in subsamples. The original continuous-input asymptotic
+    normality and inference results do not automatically extend to
+    discrete or mixed inputs. Output ties are allowed. The function
     does not provide interaction or total-order indices. Pointwise
     subsampling confidence intervals [4]_ are available when
     `return_result=True`, under the conditions described in the
@@ -1389,6 +1407,9 @@ def sobol_rank(x, y=None, *, model=None, return_result=False,
            estimator for first order Sobol index inference", Statistics &
            Probability Letters 207, 110015, 2024.
            :doi:`10.1016/j.spl.2023.110015`
+    .. [6] S. Chatterjee, "A New Coefficient of Correlation", Journal of
+           the American Statistical Association 116(536), 2009-2022, 2021.
+           :doi:`10.1080/01621459.2020.1758115`
 
     Examples
     --------
@@ -1407,6 +1428,15 @@ def sobol_rank(x, y=None, *, model=None, return_result=False,
     Average the first five lagged estimates without cyclic pairing.
 
     >>> np.allclose(sobol_rank(x, y, n_lags=5), [0.2, 0.8, 0.0], atol=0.03)
+    True
+
+    Discrete inputs are supported by breaking ties at random. A seed
+    makes the estimate reproducible.
+
+    >>> x_discrete = rng.integers(0, 2, size=(20_000, 2))
+    >>> y_discrete = x_discrete[:, 0] + 2*x_discrete[:, 1]
+    >>> np.allclose(sobol_rank(x_discrete, y_discrete, rng=42),
+    ...             [0.2, 0.8], atol=0.03)
     True
 
     Confidence intervals can be calculated from the same paired sample,
@@ -1471,15 +1501,17 @@ def sobol_rank(x, y=None, *, model=None, return_result=False,
         raise ValueError("`cyclic` must be a boolean or None.")
     y_original = y[:, 0] if scalar_output else y
 
-    indices, aggregated, constant = _sobol_rank_estimate(
-        x, y, n_lags=n_lags, cyclic=cyclic)
+    rng = np.random.default_rng(rng)
+    indices, aggregated, constant, tie_breakers = _sobol_rank_estimate(
+        x, y, n_lags=n_lags, cyclic=cyclic, rng=rng)
     if np.any(constant):
         warnings.warn("An output is constant; its Sobol' indices are undefined.",
                       ConstantInputWarning, stacklevel=2)
     first_order = indices[0] if scalar_output else indices
     if return_result:
         return SobolRankResult(first_order, x.copy(), y_original.copy(),
-                               aggregated, n_lags, cyclic)
+                               aggregated, n_lags, cyclic,
+                               _tie_breakers=tie_breakers)
     return first_order
 
 
@@ -1561,20 +1593,27 @@ def _sobol_aggregate(indices, denominator, scale, overflow_factor):
     return aggregated
 
 
-def _sobol_rank_estimate(x, y, *, check_ties=True, n_lags=1, cyclic=True):
-    """Compute componentwise and aggregate estimates on validated 2D arrays."""
+def _sobol_rank_estimate(x, y, *, rng=None, tie_breakers=None,
+                         n_lags=1, cyclic=True):
+    """Compute estimates and retain the random tie-breaking priorities."""
+    if tie_breakers is None:
+        tie_breakers = {}
     centered, denominator, scale, overflow_factor = _sobol_centered_outputs(y)
     constant = scale == 0
     # Work on one input at a time; the outputs are sorted according to
     # the input ranks, not according to their own values.
     indices = np.empty((y.shape[1], x.shape[1]), dtype=centered.dtype)
     for i, xi in enumerate(x.T):
-        order = np.argsort(xi)
-        if check_ties:
+        if i in tie_breakers:
+            order = np.lexsort((tie_breakers[i], xi))
+        else:
+            order = np.argsort(xi)
             sorted_x = xi[order]
             if np.any(sorted_x[1:] == sorted_x[:-1]):
-                raise ValueError(f"Tied observations in input column {i}; "
-                                 "the rank estimator requires distinct inputs.")
+                # Unique random priorities give a uniform ordering within
+                # each tie block without possible random-key collisions.
+                tie_breakers[i] = rng.permutation(len(xi))
+                order = np.lexsort((tie_breakers[i], xi))
         ordered = centered[order]
         numerator = np.zeros_like(denominator)
         n = len(ordered)
@@ -1591,15 +1630,16 @@ def _sobol_rank_estimate(x, y, *, check_ties=True, n_lags=1, cyclic=True):
                                   where=denominator != 0)
 
     aggregated = _sobol_aggregate(indices, denominator, scale, overflow_factor)
-    return indices, aggregated, constant
+    return indices, aggregated, constant, tie_breakers
 
 
 def _sobol_rank_subsample(subset, *, aggregate, n_lags=1, cyclic=True):
-    # The full sample was checked for ties; sampling without replacement
-    # cannot create new ties. Workers never evaluate the model again.
-    x, y = subset
-    indices, aggregated, _ = _sobol_rank_estimate(
-        x, y, check_ties=False, n_lags=n_lags, cyclic=cyclic)
+    # Restrict the full-sample random priorities to the selected rows.
+    # Sampling without replacement cannot create new ties. Workers do
+    # not draw random tie-breakers or evaluate the model again.
+    x, y, tie_breakers = subset
+    indices, aggregated, _, _ = _sobol_rank_estimate(
+        x, y, tie_breakers=tie_breakers, n_lags=n_lags, cyclic=cyclic)
     return aggregated if aggregate else indices.ravel()
 
 
