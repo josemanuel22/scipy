@@ -119,9 +119,70 @@ def test_output_ties_allowed():
     assert_allclose(stats.sobol_rank(x, y), [_reference(x, y)])
 
 
-def test_input_ties_rejected():
-    with assert_raises(ValueError):
-        stats.sobol_rank([1, 1, 2], [3, 4, 5])
+def test_input_ties_random_order():
+    x = np.array([0, 1, 0, 1, 0, 2, 2, 1])
+    y = np.array([3., 1., 5., 8., 2., 6., 4., 7.])
+    priorities = np.random.default_rng(42).permutation(len(x))
+    order = np.lexsort((priorities, x))
+    for k in (1, 3):
+        for cyclic in (True, False):
+            expected = _lag_reference(np.argsort(order), y, k, cyclic)
+            actual = stats.sobol_rank(x, y, rng=42, n_lags=k, cyclic=cyclic)
+            assert_allclose(actual, [expected], atol=1e-14)
+            assert_array_equal(actual, stats.sobol_rank(
+                x, y, rng=np.random.default_rng(42), n_lags=k, cyclic=cyclic))
+
+
+def test_input_ties_discrete_mixed_and_multioutput():
+    rng = np.random.default_rng(914)
+    b = rng.integers(0, 2, size=20_000)
+    u = rng.random(len(b))
+    mixed = np.where(b == 0, 0., u)
+    x = np.column_stack((b, u, mixed))
+    y = np.column_stack((u, b, mixed))
+    res = stats.sobol_rank(x, y, rng=12, n_lags=3)
+    assert_allclose(res[:, :2], [[0, 1], [1, 0], [.6, .2]], atol=.05)
+    assert_allclose(res[2, 2], 1, atol=.02)
+    for i, yi in enumerate(y.T):
+        assert_allclose(res[i], stats.sobol_rank(x, yi, rng=12, n_lags=3),
+                        atol=1e-14)
+
+
+def test_input_ties_subsampling_priorities_and_workers():
+    from concurrent.futures import ThreadPoolExecutor
+
+    rng = np.random.default_rng(794)
+    x = rng.integers(0, 3, size=(50, 2))
+    y = rng.normal(size=len(x))
+    res = stats.sobol_rank(x, y, rng=42, n_lags=3, return_result=True)
+    draws = res.subsample(n_resamples=11, subsample_size=17, rng=5, batch=3)
+    rng = np.random.default_rng(42)
+    priorities = [rng.permutation(len(x)) for _ in range(x.shape[1])]
+    rng = np.random.default_rng(5)
+    expected = []
+    for _ in range(11):
+        idx = rng.choice(len(x), size=17, replace=False)
+        orders = [np.lexsort((keys[idx], col[idx]))
+                  for keys, col in zip(priorities, x.T)]
+        expected.append([_lag_reference(np.argsort(order), y[idx], 3, False)
+                         for order in orders])
+    assert_allclose(draws.subsampling_distribution, np.array(expected).T,
+                    atol=1e-14)
+    with ThreadPoolExecutor(2) as executor:
+        parallel = res.subsample(n_resamples=11, subsample_size=17, rng=5,
+                                 batch=5, workers=executor.map)
+    assert_array_equal(draws.subsampling_distribution,
+                       parallel.subsampling_distribution)
+
+
+def test_rank_rng_unused_without_ties():
+    x = np.arange(10)
+    y = x**2
+    rng = np.random.default_rng(42)
+    state = rng.bit_generator.state
+    assert_array_equal(stats.sobol_rank(x, y, rng=rng),
+                       stats.sobol_rank(x, y))
+    assert_equal(rng.bit_generator.state, state)
 
 
 def test_input_arrays_unchanged():
