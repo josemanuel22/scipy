@@ -1631,7 +1631,7 @@ class SobolKNNResult:
 
 @xp_capabilities(np_only=True, reason="Uses a CPU spatial tree.")
 def sobol_knn(x, y=None, *, model=None, groups=None, n_neighbors=1,
-              total_order=True, workers=1):
+              total_order=False, workers=1):
     r"""Estimate closed and total-order Sobol' indices from paired data.
 
     Use a nearest-neighbor estimator of the residual variance [1]_ to
@@ -1662,10 +1662,11 @@ def sobol_knn(x, y=None, *, model=None, groups=None, n_neighbors=1,
         Number of other observations used for each point, between
         one and n - 1 inclusive. Larger values average more pairs
         but can increase smoothing bias.
-    total_order : bool, default: True
-        Also estimate the total-order index for each group by using its
-        complement. Set to False to compute only closed indices, e.g.
-        for dependent inputs.
+    total_order : bool, default: False
+        If True, also estimate the total-order index for each group by
+        using its complement. By default, only closed indices are computed.
+        Total-order estimation may be costly and statistically inaccurate
+        when the complement has many input variables.
     workers : int, default: 1
         Number of threads used for the spatial queries. Use -1 for all
         available processors.
@@ -1746,7 +1747,10 @@ def sobol_knn(x, y=None, *, model=None, groups=None, n_neighbors=1,
 
     Nearest-neighbor smoothing bias can be substantial for large
     groups or small samples. The dimension of the conditioning set
-    also affects tree search cost. These point estimators do not
+    also affects tree search cost. For a singleton total-order index,
+    neighbors are found in d - 1 dimensions, rather than one dimension
+    as for a first-order index. Thus total-order estimation is opt-in.
+    These point estimators do not
     currently provide confidence intervals: inference for the rank
     estimator is not automatically valid for the nearest-neighbor
     estimator.
@@ -1790,7 +1794,7 @@ def sobol_knn(x, y=None, *, model=None, groups=None, n_neighbors=1,
     >>> x = rng.normal(size=(20_000, 3))
     >>> y = x[:, 0]*x[:, 1] + x[:, 2]
     >>> res = sobol_knn(x, y, groups=[(0,), (1,), (2,), (0, 1)],
-    ...                 n_neighbors=3)
+    ...                 n_neighbors=3, total_order=True)
     >>> np.allclose(res.closed, [0, 0, 0.5, 0.5], atol=0.07)
     True
     >>> np.allclose(res.total_order, [0.5, 0.5, 0.5, 0.5], atol=0.07)
