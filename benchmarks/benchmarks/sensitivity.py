@@ -369,7 +369,8 @@ class SobolKNNComparison(Benchmark):
         rng = np.random.default_rng(seed)
         if method == "knn":
             x = rng.random((self.budget, len(self.dists)))
-            res = stats.sobol_knn(x, self.model(x.T), n_neighbors=3)
+            res = stats.sobol_knn(x, self.model(x.T), n_neighbors=3,
+                                  total_order=True)
             return res.closed, res.total_order
         res = stats.sobol_indices(func=self.model, n=n, dists=self.dists, rng=rng)
         return res.first_order, res.total_order
