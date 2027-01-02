@@ -700,3 +700,73 @@ def test_sobol_knn_input_validation():
         stats.sobol_knn(x, np.full(len(x), np.inf))
     with pytest.raises(ValueError):
         stats.sobol_knn(x[:, :0], y)
+
+
+def _lag_reference(x, y, n_lags, cyclic):
+    z = y[np.argsort(x)] - np.mean(y)
+    if cyclic:
+        products = [np.mean(z * np.roll(z, -lag))
+                    for lag in range(1, n_lags + 1)]
+    else:
+        products = [np.mean(z[:-lag] * z[lag:])
+                    for lag in range(1, n_lags + 1)]
+    return np.mean(products) / np.mean(z**2)
+
+
+def test_lagged_rank_reference():
+    rng = np.random.default_rng(591)
+    x = rng.random((30, 2))
+    y = rng.normal(size=30)
+    assert_array_equal(stats.sobol_rank(x, y),
+                       stats.sobol_rank(x, y, n_lags=1))
+    for k in (1, 3, 29):
+        for cyclic in (True, False):
+            expected = [_lag_reference(col, y, k, cyclic) for col in x.T]
+            assert_allclose(stats.sobol_rank(x, y, n_lags=k, cyclic=cyclic),
+                            expected, atol=1e-14)
+    assert_allclose(stats.sobol_rank(x, y, n_lags=3),
+                    stats.sobol_rank(x, y, n_lags=3, cyclic=False))
+
+
+def test_lagged_rank_multioutput_and_invariance():
+    rng = np.random.default_rng(492)
+    x = rng.random((100, 2))
+    y = rng.integers(-10, 11, size=(100, 2)).astype(float)
+    ref = stats.sobol_rank(x, y, n_lags=4)
+    assert_allclose(ref, [stats.sobol_rank(x, col, n_lags=4) for col in y.T])
+    assert_allclose(stats.sobol_rank(-x, y + 1e15, n_lags=4), ref, atol=1e-14)
+    res = stats.sobol_rank(x, y, n_lags=4, return_result=True)
+    assert res.n_lags == 4 and not res.cyclic
+    assert_allclose(res.aggregated_first_order,
+                    np.average(ref, axis=0, weights=np.var(y, axis=0)))
+
+
+def test_lagged_rank_subsampling():
+    rng = np.random.default_rng(362)
+    x = rng.random((40, 2))
+    y = rng.normal(size=40)
+    for cyclic in (True, False):
+        res = stats.sobol_rank(x, y, n_lags=3, cyclic=cyclic,
+                               return_result=True)
+        draws = res.subsample(n_resamples=11, subsample_size=12, rng=81)
+        rng2 = np.random.default_rng(81)
+        expected = []
+        for _ in range(11):
+            idx = rng2.choice(len(y), size=12, replace=False)
+            expected.append([_lag_reference(col[idx], y[idx], 3, cyclic)
+                             for col in x.T])
+        assert_allclose(draws.subsampling_distribution, np.array(expected).T,
+                        atol=1e-14)
+    res = stats.sobol_rank(x, y, n_lags=8, return_result=True)
+    with assert_raises(ValueError):
+        res.subsample(subsample_size=8)
+
+
+def test_invalid_rank_lags():
+    x = np.arange(6)
+    y = x**2
+    for k in (0, -1, 6, 2.5, True, None):
+        with assert_raises(ValueError):
+            stats.sobol_rank(x, y, n_lags=k)
+    with assert_raises(ValueError):
+        stats.sobol_rank(x, y, cyclic="yes")

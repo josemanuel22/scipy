@@ -837,12 +837,18 @@ class SobolRankResult:
     aggregated_first_order : ndarray
         Indices aggregated across outputs, weighted by their variances.
         Constant output components contribute zero weight.
+    n_lags : int
+        Maximum lag used for the point estimate and its subsamples.
+    cyclic : bool
+        Whether products wrap around the sorted sample.
     """
 
     first_order: np.ndarray
     _x: np.ndarray = field(repr=False)
     _y: np.ndarray = field(repr=False)
     aggregated_first_order: np.ndarray
+    n_lags: int = 1
+    cyclic: bool = True
 
     def confidence_interval(self, confidence_level=0.95, *,
                             method="symmetric", n_resamples=999,
@@ -1058,6 +1064,9 @@ class SobolRankResult:
             raise ValueError("`subsample_size` must be at least four and "
                              "less than the number of observations.")
 
+        if b <= self.n_lags:
+            raise ValueError("`subsample_size` must exceed `n_lags`.")
+
         if batch is None:
             batch = 64
         try:
@@ -1080,7 +1089,8 @@ class SobolRankResult:
         estimate = statistic.ravel()
         samples = np.empty((n_resamples, estimate.size), dtype=estimate.dtype)
         y = self._y[:, None] if self._y.ndim == 1 else self._y
-        task = partial(_sobol_rank_subsample, aggregate=aggregate)
+        task = partial(_sobol_rank_subsample, aggregate=aggregate,
+                       n_lags=self.n_lags, cyclic=self.cyclic)
         with MapWrapper(workers) as mapper:
             for start in range(0, n_resamples, batch):
                 stop = min(start + batch, n_resamples)
@@ -1211,7 +1221,8 @@ def _sobol_rank_interval_from_samples(estimate, samples, valid, factor,
 
 
 @xp_capabilities(np_only=True, reason="Uses NumPy sorting and validation.")
-def sobol_rank(x, y=None, *, model=None, return_result=False):
+def sobol_rank(x, y=None, *, model=None, return_result=False,
+               n_lags=1, cyclic=None):
     r"""Estimate first-order Sobol' indices from paired sample data.
 
     Compute first-order global sensitivity indices using the rank-based
@@ -1240,6 +1251,14 @@ def sobol_rank(x, y=None, *, model=None, return_result=False):
     return_result : bool, default: False
         If True, return a result object retaining copies of the input data,
         with a method for computing subsampling confidence intervals.
+    n_lags : int, default: 1
+        Average estimates for lags 1 through `n_lags`. Must be positive
+        and less than the number of observations.
+    cyclic : bool or None, optional
+        If True, wrap products around the sorted sample at each lag.
+        If False, use only pairs within the sample. The default (None)
+        preserves the cyclic estimator for one lag and uses noncyclic
+        pairs when averaging multiple lags.
 
     Returns
     -------
@@ -1294,6 +1313,26 @@ def sobol_rank(x, y=None, *, model=None, return_result=False):
     :math:`O(n\log n)` time per variable. All indices use the same
     `n` model evaluations, in contrast to pick-freeze designs [2]_.
 
+    With `n_lags` greater than one, average the lagged estimators inspired
+    by Klein and Rochet [5]_. For noncyclic pairs, writing
+    :math:`z_j=y_{(j;i)}-\bar y` and :math:`K` for `n_lags`,
+
+    .. math::
+
+        \widehat S_i =
+        \frac{1}{K}\sum_{\ell=1}^{K}
+        \frac{\sum_{j=1}^{n-\ell}z_j z_{j+\ell}/(n-\ell)}
+             {\sum_{j=1}^n z_j^2/n}.
+
+    Centering preserves invariance to shifts of the output even without
+    cyclic pairing. The cyclic variant includes all n pairs per lag.
+    More lags cost :math:`O(Kn)` per input and output and may reduce
+    variance at the expense of bias. The asymptotic efficiency result
+    in [5]_ requires a growing lag count under their regularity conditions;
+    a fixed lag count does not guarantee efficiency. Subsampling uses
+    the same lag count and boundary convention and requires a subsample
+    size larger than `n_lags`.
+
     By the law of total variance, the first-order index can also be
     expressed in terms of the residual variance:
 
@@ -1303,7 +1342,7 @@ def sobol_rank(x, y=None, *, model=None, return_result=False):
                          {\operatorname{Var}(Y)}.
 
     Devroye et al. [3]_ study a related nearest-neighbor estimator of
-    the residual variance. The estimator implemented here is the cyclic
+    the residual variance. By default this function uses the cyclic
     rank-based estimator of [1]_.
 
     The assumptions for consistency and asymptotic normality are
@@ -1346,6 +1385,11 @@ def sobol_rank(x, y=None, *, model=None, return_result=False):
            Annals of Statistics 22(4), 2031-2050, 1994.
            :doi:`10.1214/aos/1176325770`
 
+    .. [5] T. Klein and P. Rochet, "Efficiency of the averaged rank-based
+           estimator for first order Sobol index inference", Statistics &
+           Probability Letters 207, 110015, 2024.
+           :doi:`10.1016/j.spl.2023.110015`
+
     Examples
     --------
     For three independent uniform inputs with
@@ -1358,6 +1402,11 @@ def sobol_rank(x, y=None, *, model=None, return_result=False):
     >>> x = rng.random((20_000, 3))
     >>> y = x[:, 0] + 2*x[:, 1]
     >>> np.allclose(sobol_rank(x, y), [0.2, 0.8, 0.0], atol=0.03)
+    True
+
+    Average the first five lagged estimates without cyclic pairing.
+
+    >>> np.allclose(sobol_rank(x, y, n_lags=5), [0.2, 0.8, 0.0], atol=0.03)
     True
 
     Confidence intervals can be calculated from the same paired sample,
@@ -1407,15 +1456,30 @@ def sobol_rank(x, y=None, *, model=None, return_result=False):
     x, y, scalar_output = _sobol_sample_data(x, y, model)
     if not isinstance(return_result, (bool, np.bool_)):
         raise ValueError("`return_result` must be a boolean.")
+    if isinstance(n_lags, (bool, np.bool_)):
+        raise ValueError("`n_lags` must be a positive integer.")
+    try:
+        n_lags = operator.index(n_lags)
+    except TypeError as exc:
+        raise ValueError("`n_lags` must be a positive integer.") from exc
+    if not 1 <= n_lags < len(x):
+        raise ValueError("`n_lags` must be positive and less than the "
+                         "number of observations.")
+    if cyclic is None:
+        cyclic = n_lags == 1
+    elif not isinstance(cyclic, (bool, np.bool_)):
+        raise ValueError("`cyclic` must be a boolean or None.")
     y_original = y[:, 0] if scalar_output else y
 
-    indices, aggregated, constant = _sobol_rank_estimate(x, y)
+    indices, aggregated, constant = _sobol_rank_estimate(
+        x, y, n_lags=n_lags, cyclic=cyclic)
     if np.any(constant):
         warnings.warn("An output is constant; its Sobol' indices are undefined.",
                       ConstantInputWarning, stacklevel=2)
     first_order = indices[0] if scalar_output else indices
     if return_result:
-        return SobolRankResult(first_order, x.copy(), y_original.copy(), aggregated)
+        return SobolRankResult(first_order, x.copy(), y_original.copy(),
+                               aggregated, n_lags, cyclic)
     return first_order
 
 
@@ -1497,7 +1561,7 @@ def _sobol_aggregate(indices, denominator, scale, overflow_factor):
     return aggregated
 
 
-def _sobol_rank_estimate(x, y, *, check_ties=True):
+def _sobol_rank_estimate(x, y, *, check_ties=True, n_lags=1, cyclic=True):
     """Compute componentwise and aggregate estimates on validated 2D arrays."""
     centered, denominator, scale, overflow_factor = _sobol_centered_outputs(y)
     constant = scale == 0
@@ -1512,8 +1576,16 @@ def _sobol_rank_estimate(x, y, *, check_ties=True):
                 raise ValueError(f"Tied observations in input column {i}; "
                                  "the rank estimator requires distinct inputs.")
         ordered = centered[order]
-        numerator = np.sum(ordered[:-1] * ordered[1:], axis=0)
-        numerator += ordered[-1] * ordered[0]
+        numerator = np.zeros_like(denominator)
+        n = len(ordered)
+        for lag in range(1, n_lags + 1):
+            products = np.sum(ordered[:-lag] * ordered[lag:], axis=0)
+            if cyclic:
+                products += np.sum(ordered[-lag:] * ordered[:lag], axis=0)
+            else:
+                products *= n / (n - lag)
+            numerator += products
+        numerator /= n_lags
         indices[:, i] = np.divide(numerator, denominator,
                                   out=np.full_like(numerator, np.nan),
                                   where=denominator != 0)
@@ -1522,11 +1594,12 @@ def _sobol_rank_estimate(x, y, *, check_ties=True):
     return indices, aggregated, constant
 
 
-def _sobol_rank_subsample(subset, *, aggregate):
+def _sobol_rank_subsample(subset, *, aggregate, n_lags=1, cyclic=True):
     # The full sample was checked for ties; sampling without replacement
     # cannot create new ties. Workers never evaluate the model again.
     x, y = subset
-    indices, aggregated, _ = _sobol_rank_estimate(x, y, check_ties=False)
+    indices, aggregated, _ = _sobol_rank_estimate(
+        x, y, check_ties=False, n_lags=n_lags, cyclic=cyclic)
     return aggregated if aggregate else indices.ravel()
 
 
